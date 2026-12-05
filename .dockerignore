@@ -1,3 +1,6 @@
 **
 !Dockerfile
 !index.html
+!public/
+!public/**
+**/.DS_Store
