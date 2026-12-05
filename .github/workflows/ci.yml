@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and test the production image
+        env:
+          IMAGE: qbit-swap:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build -t "$IMAGE" .
+          cid=$(docker run -d -p 127.0.0.1::8080 "$IMAGE")
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          url=http://$(docker port "$cid" 8080/tcp)
+          curl --retry 20 --retry-all-errors --retry-delay 1 --retry-max-time 45 --max-time 5 -fsS "$url/" -o /dev/null || { docker logs "$cid"; exit 1; }
+          curl -fsS "$url/" | grep -iF 'swap'
