@@ -10,7 +10,7 @@
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
   const site = document.querySelector(".site-header").dataset.siteHost;
   if (local && ports[site] === location.port) {
-    for (const link of document.querySelectorAll('a[href^="https://"]')) {
+    for (const link of document.querySelectorAll('a[href^="https://"]:not([rel~="external"])')) {
       const url = new URL(link.href);
       if (!Object.hasOwn(ports, url.hostname)) continue;
       const port = ports[url.hostname];
