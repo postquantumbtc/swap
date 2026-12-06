@@ -3,10 +3,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from .catalog import catalog, timestamp
+from .catalog import catalog, network, timestamp
 from .chains import reader
 from .db import connect, lock_network, verify
-from .rpc import RPCError, Unavailable, providers
+from .rpc import RateLimited, RPCError, Unavailable, providers
 
 
 def agree(pair, fn):
@@ -172,6 +172,7 @@ def scan_once(chain, pair):
         lock_network(db, chain)
         state = db.execute("SELECT * FROM networks WHERE chain=%s FOR UPDATE", (chain,)).fetchone()
         height = state["height"]
+        previous = None
         if height is not None and head < height:
             raise Unavailable("A provider is behind the last checkpoint.")
         if height is not None:
@@ -195,7 +196,7 @@ def scan_once(chain, pair):
                 end = slots[-1]
             else:
                 end = head
-        point = agree(pair, lambda r: r.point(end))
+        point = previous if previous and previous.height == end else agree(pair, lambda r: r.point(end))
         if height is not None and end > height and targets:
             events = agree(pair, lambda r: sorted(r.scan(height + 1, end, targets)))
             if agree(pair, lambda r: r.point(end)) != point:
@@ -221,13 +222,19 @@ def scan_once(chain, pair):
 
 def watch(chain):
     pair = None
+    interval = 3 if network() == "regtest" or chain == "qbit" else 30
+    if chain == "bitcoin" and network() != "regtest":
+        interval = 75
     while True:
+        delay = interval
         try:
             if pair is None:
                 pair = readers(chain)
             if scan_once(chain, pair):
                 continue
         except Exception as exc:
+            if isinstance(exc, RateLimited):
+                delay = max(delay, exc.retry_after)
             logging.warning("%s scanner paused (%s).", chain, type(exc).__name__)
             try:
                 with connect() as db:
@@ -237,7 +244,7 @@ def watch(chain):
                     )
             except Exception:
                 pass
-        time.sleep(3)
+        time.sleep(delay)
 
 
 def run():

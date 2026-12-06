@@ -15,7 +15,7 @@ from .custody import (
     source_receipt,
 )
 from .db import connect, lock_network, lock_treasury, verify
-from .rpc import Core, RPCError, Unavailable
+from .rpc import Core, RateLimited, RPCError, Unavailable
 from .watcher import agree, readers
 
 
@@ -414,6 +414,7 @@ def run():
     def private_loop(chain):
         last_inventory = 0
         while True:
+            delay = 4
             try:
                 core = Core() if chain == "qbit" else None
                 if chain == "qbit":
@@ -433,8 +434,10 @@ def run():
                         audit_asset_payouts(chain, pair)
                     last_inventory = time.monotonic()
             except Exception as exc:
+                if isinstance(exc, RateLimited):
+                    delay = exc.retry_after
                 logging.warning("%s signer waiting (%s).", chain, type(exc).__name__)
-            time.sleep(4)
+            time.sleep(delay)
 
     replenish(keys)
     with ThreadPoolExecutor(max_workers=len(catalog()) + 1) as pool:

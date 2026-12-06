@@ -1,8 +1,10 @@
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 import pytest
+import requests
 from eth_account import Account
 from qbitswap.catalog import (
     CHAINS,
@@ -15,12 +17,26 @@ from qbitswap.catalog import (
 )
 from qbitswap.chains import TRANSFER, ata, reader
 from qbitswap.custody import Keys, prepare_source
-from qbitswap.rpc import Unavailable
+from qbitswap.rpc import Endpoint, RateLimited, Unavailable
 from qbitswap.watcher import agree
 from solders.hash import Hash
 from solders.transaction import Transaction
 from tronpy.keys import Signature, to_hex_address
 from tronpy.proto import calculate_txid_from_raw_data
+
+
+@pytest.mark.parametrize(("header", "wait"), [(None, 60), ("90", 90), ("Thu, 01 Jan 1970 00:02:00 GMT", 100)])
+def test_rpc_rate_limit_carries_provider_retry_delay(monkeypatch, header, wait):
+    endpoint = Endpoint("https://example.invalid")
+    response = requests.Response()
+    response.status_code = 429
+    if header:
+        response.headers["Retry-After"] = header
+    monkeypatch.setattr(endpoint.http, "post", lambda *args, **kwargs: response)
+    monkeypatch.setattr("qbitswap.rpc.time.time", lambda: 20)
+    with pytest.raises(RateLimited) as problem:
+        endpoint.rpc("getblockcount")
+    assert problem.value.retry_after == wait
 
 
 @pytest.fixture
@@ -247,6 +263,8 @@ def test_dual_provider_transfers_and_refund_signatures(keys, chain, asset):
 
 
 def test_price_and_input_boundaries(monkeypatch):
+    monkeypatch.setattr("qbitswap.catalog._prices", {})
+    monkeypatch.setattr("qbitswap.catalog._next_price_request", 0)
     btc = CHAINS["bitcoin"].assets[0]
     assert tuple(display(v) for v in proceeds(amount_units("0.001", 8), btc, 1)) == ("100", "99.9")
     assert cross_rate(btc, 1000) == (1, 1000)
@@ -265,6 +283,46 @@ def test_price_and_input_boundaries(monkeypatch):
     with pytest.raises(Problem, match="fresh"):
         cross_rate(CHAINS["ethereum"].assets[0], 1000)
     assert cross_rate(CHAINS["ethereum"].assets[0], 999) == (Decimal("0.04"), 879)
+
+
+def test_concurrent_quotes_share_prices_and_expire_during_an_outage(monkeypatch):
+    monkeypatch.setattr("qbitswap.catalog._prices", {})
+    monkeypatch.setattr("qbitswap.catalog._next_price_request", 0)
+    calls = []
+
+    class Reply:
+        def raise_for_status(self):
+            pass
+
+        def json(self, **kwargs):
+            return {
+                "ethereum": {"btc": "0.04", "last_updated_at": 995},
+                "solana": {"btc": "0.002", "last_updated_at": 1000},
+                "tether": {"btc": "NaN", "last_updated_at": 1000},
+                "usd-coin": {"btc": "0.00001", "last_updated_at": 1200},
+            }
+
+    def fetch(url, **kwargs):
+        calls.append(set(kwargs["params"]["ids"].split(",")))
+        if len(calls) > 1:
+            raise requests.HTTPError("429")
+        return Reply()
+
+    monkeypatch.setattr("qbitswap.catalog.requests.get", fetch)
+    eth, sol = CHAINS["ethereum"].assets[0], CHAINS["solana"].assets[0]
+    with ThreadPoolExecutor(4) as pool:
+        quotes = list(pool.map(lambda asset: cross_rate(asset, 1000), [eth, sol] * 3))
+    assert quotes == [(Decimal("0.04"), 995), (Decimal("0.002"), 1000)] * 3
+    assert calls == [{"binancecoin", "ethereum", "solana", "tether", "tron", "usd-coin"}]
+    for token in CHAINS["ethereum"].assets[1:]:
+        with pytest.raises(Problem, match="fresh"):
+            cross_rate(token, 1000)
+    monkeypatch.setattr("qbitswap.catalog._next_price_request", 0)
+    assert cross_rate(eth, 1115) == (Decimal("0.04"), 995)
+    with pytest.raises(Problem, match="fresh"):
+        cross_rate(eth, 1116)
+    assert cross_rate(sol, 1120) == (Decimal("0.002"), 1000)
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("chain", ["ethereum", "solana", "tron"])

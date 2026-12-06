@@ -1,6 +1,9 @@
 import json
 import os
+import time
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
+from math import ceil
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -10,6 +13,19 @@ from .catalog import QBIT_GENESIS, network
 
 class Unavailable(Exception):
     """An upstream response is unavailable, inconsistent or incomplete."""
+
+
+class RateLimited(Unavailable):
+    def __init__(self, retry_after):
+        super().__init__("Upstream RPC rate limit reached.")
+        try:
+            seconds = int(retry_after)
+        except (TypeError, ValueError):
+            try:
+                seconds = ceil(parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                seconds = 60
+        self.retry_after = max(5, seconds)
 
 
 class RPCError(Unavailable):
@@ -28,6 +44,8 @@ class Endpoint:
     def post(self, path, payload):
         try:
             reply = self.http.post(self.url + path, json=payload, timeout=(5, 35), allow_redirects=False)
+            if reply.status_code == 429:
+                raise RateLimited(reply.headers.get("Retry-After"))
             if reply.status_code not in (200, 400, 500):
                 raise Unavailable(f"Upstream HTTP {reply.status_code}.")
             return reply.json(parse_float=Decimal)

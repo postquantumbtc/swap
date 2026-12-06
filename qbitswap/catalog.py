@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from threading import Lock
 
 import requests
 from embit import networks, script
@@ -197,31 +198,57 @@ def address(chain, value):
     raise Problem("Enter a valid address for the selected network.")
 
 
-def cross_rate(asset, now):
-    if asset.symbol == "BTC":
-        return Decimal(1), now
+_PRICE_IDS = sorted({asset.price_id for chain in CHAINS.values() for asset in chain.assets if asset != BTC})
+_price_lock = Lock()
+_prices = {}
+_next_price_request = 0.0
+
+
+def _refresh_prices(now):
     key = os.getenv("COINGECKO_PRO_API_KEY")
     host = "pro-api" if key else "api"
     headers = {"x-cg-pro-api-key": key} if key else {}
-    try:
-        reply = requests.get(
-            f"https://{host}.coingecko.com/api/v3/simple/price",
-            headers=headers,
-            params={
-                "ids": asset.price_id,
-                "vs_currencies": "btc",
-                "precision": "full",
-                "include_last_updated_at": "true",
-            },
-            timeout=8,
-        )
-        reply.raise_for_status()
-        price = reply.json(parse_float=Decimal)[asset.price_id]
-        rate, updated = Decimal(price["btc"]), int(price["last_updated_at"])
-        if rate.is_finite() and rate > 0 and 0 <= now - updated <= 120:
-            return rate, updated
-    except (requests.RequestException, ValueError, KeyError, TypeError, ArithmeticError):
-        pass
+    reply = requests.get(
+        f"https://{host}.coingecko.com/api/v3/simple/price",
+        headers=headers,
+        params={
+            "ids": ",".join(_PRICE_IDS),
+            "vs_currencies": "btc",
+            "precision": "full",
+            "include_last_updated_at": "true",
+        },
+        timeout=8,
+    )
+    reply.raise_for_status()
+    prices = reply.json(parse_float=Decimal)
+    for price_id in _PRICE_IDS:
+        try:
+            price = prices[price_id]
+            rate, updated = Decimal(price["btc"]), int(price["last_updated_at"])
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            continue
+        if not rate.is_finite() or rate <= 0 or updated > now:
+            continue
+        previous = _prices.get(price_id)
+        if previous is None or updated >= previous[1]:
+            _prices[price_id] = rate, updated
+
+
+def cross_rate(asset, now):
+    if asset.symbol == "BTC":
+        return Decimal(1), now
+    global _next_price_request
+    started = time.monotonic()
+    with _price_lock:
+        if time.monotonic() >= _next_price_request:
+            try:
+                _refresh_prices(now)
+            except (requests.RequestException, ValueError):
+                pass
+            _next_price_request = time.monotonic() + 30
+        price = _prices.get(asset.price_id)
+        if price and 0 <= now + int(time.monotonic() - started) - price[1] <= 120:
+            return price
     raise Problem("A fresh BTC exchange rate is unavailable for this asset.", 503)
 
 

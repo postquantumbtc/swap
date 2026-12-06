@@ -38,7 +38,7 @@ Bitcoin endpoints must support full blocks, transaction indexing and UTXO lookup
 
 ## Rehearsal and opening
 
-On Aden, supply `config/test-registry.json` with all seven lowercase chain keys from the registry. Each entry has an `identity` and a `tokens` object mapping each supported stablecoin symbol to its six-decimal test contract or mint. Identities are a Bitcoin genesis hash, decimal EVM chain ID, Solana genesis hash or TRON genesis block ID. Use dedicated test tokens where the issuer has no public test deployment. Test and mainnet identities and token addresses are checked separately.
+For Aden rehearsals, copy `deploy/aden-registry.json` to `config/test-registry.json`. It pins Bitcoin Testnet4, Ethereum Sepolia, BSC Testnet, Base Sepolia, Arbitrum Sepolia, Solana Devnet and TRON Nile. The registry includes Circle's test USDC deployments. Each USDT entry represents the test asset published by Aave on Sepolia, Orca on Solana Devnet or the Nile faucet on TRON. Each reader checks the network identity and six-decimal token precision. [Circle test contracts](https://developers.circle.com/stablecoins/usdc-contract-addresses) · [Aave Sepolia address book](https://github.com/aave-dao/aave-address-book/blob/main/src/AaveV3Sepolia.sol) · [Orca Devnet mints](https://github.com/orca-so/typescript-sdk/blob/main/src/constants/devnet/tokens.ts) · [Nile test tokens](https://nileex.io/join/getJoinPage)
 
 After funding the Aden payment wallet and the external test treasuries, set `SWAP_OPEN=1` on the rehearsal web process. For each network and asset, complete an exact payment and an operator-approved incorrect-amount refund in each direction. Export the confirmed transaction references and import them into the mainnet ledger.
 
