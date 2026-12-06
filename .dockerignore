@@ -3,4 +3,8 @@
 !index.html
 !public/
 !public/**
+!requirements.txt
+!qbitswap/
+!qbitswap/**
+**/__pycache__/
 **/.DS_Store

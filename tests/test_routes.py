@@ -1,0 +1,297 @@
+import base64
+import json
+from decimal import Decimal
+
+import pytest
+from eth_account import Account
+from qbitswap.catalog import (
+    CHAINS,
+    Problem,
+    address,
+    amount_units,
+    cross_rate,
+    display,
+    proceeds,
+)
+from qbitswap.chains import TRANSFER, ata, reader
+from qbitswap.custody import Keys, prepare_source
+from qbitswap.rpc import Unavailable
+from qbitswap.watcher import agree
+from solders.hash import Hash
+from solders.transaction import Transaction
+from tronpy.keys import Signature, to_hex_address
+from tronpy.proto import calculate_txid_from_raw_data
+
+
+@pytest.fixture
+def keys(monkeypatch, tmp_path):
+    path = tmp_path / "test-key"
+    path.write_text(bytes(range(64)).hex())
+    monkeypatch.setenv("SWAP_NETWORK", "main")
+    monkeypatch.setenv("SWAP_SEED_FILE", str(path))
+    return Keys()
+
+
+class FixtureRPC:
+    """Recorded response shapes with a single transfer to the specified account."""
+
+    def __init__(self, chain, asset, dest, units):
+        self.chain, self.asset, self.dest, self.units = chain, asset, dest, units
+        self.identity = CHAINS[chain].identity
+        self.hash = "0x" + "42" * 32
+        self.sig = "12" * 32
+        self.error = False
+
+    def rpc(self, method, *args):
+        a, addr, units = self.asset, self.dest, self.units
+        if method == "eth_call" and args[0]["data"] == "0x313ce567":
+            return "0x06"
+        if method == "getAccountInfo":
+            from qbitswap.chains import SPL
+
+            return {
+                "value": {"owner": str(SPL), "data": {"parsed": {"type": "mint", "info": {"decimals": 6}}}}
+            }
+        if method == "getblockhash":
+            return self.identity if args[0] == 0 else self.hash
+        if method == "getblockcount":
+            return 106
+        if method == "getblockheader":
+            return {"hash": self.hash, "time": 1000, "height": 101}
+        if method == "eth_chainId":
+            return hex(int(self.identity))
+        if method == "eth_getBlockByNumber":
+            return {"number": "0x65", "hash": self.hash, "timestamp": "0x3e8", "transactions": [self.sig]}
+        if method == "debug_traceBlockByHash":
+            root = {
+                "type": "CALL",
+                "to": "0x" + "10" * 20,
+                "calls": [{"type": "CALL", "to": addr, "value": hex(0 if a.contract else units)}],
+            }
+            if self.error:
+                root["error"] = "execution reverted"
+            return [{"txHash": self.sig, "result": root}]
+        if method == "eth_getLogs":
+            if not a.contract or self.error:
+                return []
+            return [
+                {
+                    "address": a.contract,
+                    "topics": ["0x" + TRANSFER, "0x" + "0" * 64, "0x" + addr[2:].zfill(64)],
+                    "blockHash": self.hash,
+                    "blockNumber": "0x65",
+                    "transactionHash": self.sig,
+                    "logIndex": "0x1",
+                    "data": hex(units),
+                }
+            ]
+        if method == "eth_estimateGas":
+            return "0xc350"
+        if method == "eth_gasPrice":
+            return "0x3b9aca00"
+        if method == "eth_getTransactionCount":
+            return "0x1"
+        if method == "getBlock" and self.chain == "bitcoin":
+            raise AssertionError("Bitcoin Core methods are lowercase.")
+        if method == "getblock":
+            return {
+                "hash": self.hash,
+                "time": 1000,
+                "tx": [
+                    {
+                        "txid": self.sig,
+                        "vin": [{"txid": "0" * 64}],
+                        "vout": [
+                            {"n": 2, "value": Decimal(units) / 10**8, "scriptPubKey": {"address": addr}}
+                        ],
+                    }
+                ],
+            }
+        if method == "getGenesisHash":
+            return self.identity
+        if method == "getSlot":
+            return 101
+        if method == "getBlock":
+            return {"blockhash": self.hash, "blockTime": 1000}
+        if method == "getSignaturesForAddress":
+            return (
+                [{"signature": self.sig, "slot": 101, "err": None}]
+                if args[0] == (ata(addr, a.contract) if a.contract else addr)
+                else []
+            )
+        if method == "getTransaction":
+            pub = ata(addr, a.contract) if a.contract else addr
+            token = (
+                [
+                    {
+                        "mint": a.contract,
+                        "owner": addr,
+                        "accountIndex": 0,
+                        "uiTokenAmount": {"amount": str(units)},
+                    }
+                ]
+                if a.contract
+                else []
+            )
+            return {
+                "slot": 101,
+                "transaction": {"message": {"accountKeys": [{"pubkey": pub}]}},
+                "meta": {
+                    "err": "failed" if self.error else None,
+                    "preBalances": [10],
+                    "postBalances": [10 if token else 10 + units],
+                    "preTokenBalances": [],
+                    "postTokenBalances": token,
+                },
+            }
+        if method == "getLatestBlockhash":
+            return {"value": {"blockhash": str(Hash.from_bytes(bytes(range(32))))}}
+        raise AssertionError(method)
+
+    def post(self, path, data):
+        a, addr, units = self.asset, self.dest, self.units
+        if path.endswith("/triggerconstantcontract") and data["function_selector"] == "decimals()":
+            return {"constant_result": ["06"]}
+        if path.endswith("/getnowblock"):
+            return {"blockID": "11" * 32, "block_header": {"raw_data": {"number": 101}}}
+        if path.endswith("/getblockbynum"):
+            if data["num"] == 0:
+                return {"blockID": self.identity}
+            contract = {
+                "type": "TriggerSmartContract" if a.contract else "TransferContract",
+                "parameter": {"value": {"to_address": to_hex_address(addr), "amount": units}},
+            }
+            return {
+                "blockID": self.hash,
+                "block_header": {"raw_data": {"timestamp": 1000000}},
+                "transactions": [
+                    {
+                        "txID": self.sig,
+                        "ret": [{"contractRet": "REVERT" if self.error else "SUCCESS"}],
+                        "raw_data": {"contract": [contract]},
+                    }
+                ],
+            }
+        if path.endswith("/gettransactioninfobyblocknum"):
+            log = (
+                {
+                    "address": to_hex_address(a.contract)[2:],
+                    "topics": [TRANSFER, "0" * 64, to_hex_address(addr)[2:].zfill(64)],
+                    "data": hex(units)[2:],
+                }
+                if a.contract
+                else None
+            )
+            return [{"id": self.sig, "log": [log] if log else []}]
+        raise AssertionError(path)
+
+
+ROUTES = [(c, a) for c, chain in CHAINS.items() for a in chain.assets]
+
+
+@pytest.mark.parametrize("chain,asset", ROUTES, ids=[c + "-" + a.symbol for c, a in ROUTES])
+def test_dual_provider_transfers_and_refund_signatures(keys, chain, asset):
+    dest = keys.address(chain, 1)
+    assert address(chain, dest) == dest
+    units = 12 * 10**asset.decimals
+    endpoints = [FixtureRPC(chain, asset, dest, units) for _ in range(2)]
+    pair = [reader(chain, p) for p in endpoints]
+    for r in pair:
+        r.check()
+        assert r.head() == 101
+    events = agree(pair, lambda r: list(r.scan(101, 101, {dest})))
+    assert len(events) == 1 and (events[0].address, events[0].symbol, events[0].amount) == (
+        dest,
+        asset.symbol,
+        units,
+    )
+    endpoints[1].units += 1
+    with pytest.raises(Unavailable, match="disagree"):
+        agree(pair, lambda r: list(r.scan(101, 101, {dest})))
+    if chain == "bitcoin":
+        return  # The real-node test exercises Bitcoin signing and broadcasting.
+    endpoints[0].error = True
+    assert not list(pair[0].scan(101, 101, {dest}))
+    job = dict(chain=chain, source_idx=0, destination=dest, units=units, symbol=asset.symbol)
+    raw, txid = prepare_source(endpoints[0], keys, job)
+    if CHAINS[chain].family == "evm":
+        assert Account.recover_transaction(raw).lower() == keys.address(chain, 0)
+        assert len(txid) == 66
+        from eth_account._utils.legacy_transactions import Transaction as Legacy
+
+        decoded = Legacy.from_bytes(bytes.fromhex(raw[2:]))
+        assert (decoded.v - 35) // 2 == int(CHAINS[chain].identity)
+        assert decoded.to.hex() == (asset.contract or dest)[2:]
+        if asset.contract:
+            assert decoded.data.hex() == "a9059cbb" + dest[2:].zfill(64) + f"{units:064x}"
+        else:
+            assert decoded.value == units
+    elif chain == "solana":
+        signed = Transaction.from_bytes(base64.b64decode(raw))
+        signed.verify()
+        assert str(signed.signatures[0]) == txid
+        accounts = {str(p) for p in signed.message.account_keys}
+        assert (ata(dest, asset.contract) if asset.contract else dest) in accounts
+        assert units.to_bytes(8, "little") in signed.message.instructions[-1].data
+    else:
+        signed = json.loads(raw)
+        assert calculate_txid_from_raw_data(signed["raw_data"]) == txid
+        signer = Signature(bytes.fromhex(signed["signature"][0])).recover_public_key_from_msg_hash(
+            bytes.fromhex(txid)
+        )
+        assert signer.to_base58check_address() == keys.address(chain, 0)
+        value = signed["raw_data"]["contract"][0]["parameter"]["value"]
+        assert value.get("amount", units) == units
+        if asset.contract:
+            assert value["data"] == "a9059cbb" + to_hex_address(dest)[2:].zfill(64) + f"{units:064x}"
+
+
+def test_price_and_input_boundaries(monkeypatch):
+    btc = CHAINS["bitcoin"].assets[0]
+    assert tuple(display(v) for v in proceeds(amount_units("0.001", 8), btc, 1)) == ("100", "99.9")
+    assert cross_rate(btc, 1000) == (1, 1000)
+    for bad in ("1e3", "-1", "0", "1.000000001", 1.2, "NaN"):
+        with pytest.raises(Problem):
+            amount_units(bad, 8)
+
+    class Reply:
+        def raise_for_status(self):
+            pass
+
+        def json(self, **kwargs):
+            return {"ethereum": {"btc": Decimal("0.04"), "last_updated_at": 879}}
+
+    monkeypatch.setattr("qbitswap.catalog.requests.get", lambda *a, **kw: Reply())
+    with pytest.raises(Problem, match="fresh"):
+        cross_rate(CHAINS["ethereum"].assets[0], 1000)
+    assert cross_rate(CHAINS["ethereum"].assets[0], 999) == (Decimal("0.04"), 879)
+
+
+@pytest.mark.parametrize("chain", ["ethereum", "solana", "tron"])
+def test_wrong_token_is_not_credited(keys, chain, monkeypatch):
+    asset = CHAINS[chain].assets[1]
+    dest = keys.address(chain, 13)
+    rpc = FixtureRPC(chain, asset, dest, 1000000)
+    if chain == "tron":
+        original = rpc.post
+
+        def fake_contract(path, data):
+            result = original(path, data)
+            if path.endswith("gettransactioninfobyblocknum"):
+                result[0]["log"][0]["address"] = to_hex_address(keys.address(chain, 55))[2:]
+            return result
+
+        monkeypatch.setattr(rpc, "post", fake_contract)
+    else:
+        original = rpc.rpc
+
+        def fake_contract(method, *args):
+            result = original(method, *args)
+            if method == "eth_getLogs":
+                result[0]["address"] = keys.address(chain, 55)
+            if method == "getTransaction":
+                result["meta"]["postTokenBalances"][0]["mint"] = keys.address(chain, 55)
+            return result
+
+        monkeypatch.setattr(rpc, "rpc", fake_contract)
+    assert list(reader(chain, rpc).scan(101, 101, {dest})) == []

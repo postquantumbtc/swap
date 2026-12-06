@@ -1,0 +1,9 @@
+Flask==3.1.3
+gunicorn==25.3.0
+psycopg[binary]==3.3.9
+qrcode==8.2
+requests==2.34.2
+embit==0.8.0
+eth-account==0.13.7
+solders==0.27.1
+tronpy[offline]==0.6.2

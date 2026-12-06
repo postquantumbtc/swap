@@ -1,0 +1,163 @@
+.swap-card, #asset-dialog {
+  width: min(100%, 488px);
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  background: var(--white);
+  color: var(--ink);
+  box-shadow: 0 8px 32px rgb(16 44 35 / 5%);
+}
+.swap-card { margin: clamp(14px, 5vh, 58px) auto; }
+.card-heading, .dialog-heading, .amount-row, .asset-pill, .price-info summary, .actions {
+  display: flex;
+  align-items: center;
+}
+.card-heading, .dialog-heading { justify-content: space-between; gap: 10px; }
+.card-heading { padding: 4px 6px 17px; }
+.card-heading h1, .swap-card h2, .dialog-heading h2 {
+  margin: 0;
+  font-weight: 650;
+  letter-spacing: -.04em;
+}
+.card-heading h1 { font-size: 28px; line-height: 1.2; }
+.swap-card h2, .dialog-heading h2 { font-size: 21px; }
+.swap-card .network { margin: 0; }
+.swap-amounts { display: grid; gap: 4px; position: relative; }
+.amount-box {
+  padding: 15px 16px 12px;
+  background: var(--paper);
+  border: 1px solid transparent;
+  border-radius: 16px;
+}
+.amount-box:focus-within { border-color: #91aca0; }
+.leg-label, .network-name, .small, .price-info p { color: var(--muted); }
+.leg-label, .recipient-field label, #instructions label { font-size: 14px; font-weight: 570; }
+.amount-row { min-height: 47px; justify-content: space-between; gap: 8px; }
+#amount, #receive {
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ink);
+  font: 500 clamp(28px, 5vw, 38px)/1.2 var(--sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -.055em;
+}
+#amount:focus-visible { outline: none; }
+#amount::placeholder, #receive:empty, #receive.muted { color: var(--muted); }
+#receive.long { font-size: clamp(18px, 4vw, 26px); }
+.asset-pill {
+  flex: none;
+  gap: 6px;
+  padding: 5px 10px 5px 6px;
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  color: var(--ink);
+  background: var(--white);
+}
+.asset-pill strong { font-size: 17px; font-weight: 650; line-height: 1.15; letter-spacing: -.03em; }
+.asset-button { min-height: 36px; }
+.asset-button:hover { border-color: #94aba0; }
+.fixed-asset { border-color: transparent; background: transparent; padding-right: 0; }
+.chevron { display: inline-block; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); }
+.coin {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--forest);
+  color: white;
+  font: 700 16px/1 var(--sans);
+}
+.coin[data-token="BTC"] { background: #f7931a; color: #31200c; }
+.coin[data-token="ETH"] { background: #526bb6; }
+.coin[data-token="USDC"] { background: #2775ca; }
+.coin[data-token="USDT"] { background: #16745e; }
+.coin[data-token="SOL"] { background: #332746; }
+.coin[data-token="TRX"] { background: #b63b38; }
+.coin[data-token="BNB"] { background: #edc23e; color: #362702; }
+.network-name { text-align: right; font-size: 12px; margin: 0; line-height: 1.3; }
+.direction {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-content: center;
+  border: 3px solid var(--white);
+  border-radius: 9px;
+  background: #e9eeeb;
+  color: var(--forest);
+  font-size: 18px;
+  cursor: pointer;
+}
+.direction:hover:enabled { background: #d8e6dc; }
+.network-tools { display: flex; align-items: center; gap: 10px; font-size: 12px; }
+.recipient-field { margin: 18px 4px 0; }
+.recipient-field label, #instructions label { display: block; margin-bottom: 6px; }
+#recipient, #deposit, #asset-search {
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 9px 12px;
+  color: var(--ink);
+  background: white;
+  font: inherit;
+}
+#recipient, #deposit { font-size: 14px; }
+.price-info { margin: 4px 4px 8px; font-size: 13px; }
+.price-info summary { min-height: 41px; justify-content: space-between; gap: 8px; cursor: pointer; list-style: none; }
+.price-info summary::-webkit-details-marker { display: none; }
+.price-info summary:focus-visible { outline: 3px solid #397fb4; outline-offset: 2px; border-radius: 4px; }
+.price-info .fee { color: var(--muted); }
+.fee .chevron { margin: 0 3px 0 4px; }
+.price-info[open] .chevron { transform: rotate(225deg); }
+.price-info p { margin: 0 0 12px; }
+.primary, .secondary {
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  font-weight: 650;
+}
+.primary { background: var(--lime); color: var(--forest); }
+.primary:hover:enabled { background: #b8ed78; }
+.primary:disabled { opacity: .55; cursor: default; }
+#quote-button { width: 100%; min-height: 49px; font-size: 16px; }
+.secondary { background: white; color: var(--ink); border-color: var(--line); }
+.secondary:hover { border-color: var(--muted); }
+.actions { gap: 8px; flex-wrap: wrap; }
+.actions button { flex: 1 1 auto; }
+#quote, #order { padding: 2px 4px 4px; }
+.details { margin: 12px 0 20px; font-size: 14px; }
+.details > div { display: flex; justify-content: space-between; gap: 14px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.details dt { color: var(--muted); flex: 0 0 38%; }
+.details dd { margin: 0; min-width: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.details .total { color: var(--forest); font-weight: 650; }
+#qr { display: block; margin: 14px auto; }
+#copy { margin: 8px 0; }
+#transactions { overflow-wrap: anywhere; font-size: 13px; }
+#transactions a { color: var(--link); text-decoration: underline; }
+.small { font-size: 13px; }
+.field-error, #message { padding: 0 4px; margin: 10px 0 0; font-size: 14px; color: #963e26; overflow-wrap: anywhere; }
+#asset-dialog { max-width: calc(100vw - 32px); max-height: min(560px, 84dvh); padding: 20px; }
+#asset-dialog::backdrop { background: rgb(20 35 38 / 34%); }
+.dialog-heading { margin: 0 0 12px; }
+#close-dialog { min-width: 40px; min-height: 40px; border: 0; background: transparent; border-radius: 50%; font-size: 25px; color: var(--muted); }
+#asset-list { margin-top: 10px; }
+.asset-option { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; background: transparent; border: 0; border-radius: 9px; padding: 7px 8px; color: var(--ink); text-align: left; }
+.asset-option:hover:enabled, .asset-option[aria-pressed="true"] { background: var(--paper); }
+.asset-option .asset-chain { margin-left: auto; font-size: 13px; color: var(--muted); }
+.asset-option:disabled { opacity: .5; cursor: default; }
+[hidden] { display: none !important; }
+@media (max-width: 480px) {
+  .swap-card { margin: 4px auto 24px; padding: 12px; border-radius: 20px; }
+  .amount-box { padding: 12px; }
+}

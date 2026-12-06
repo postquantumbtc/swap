@@ -1,0 +1,48 @@
+# Overlay for a private production Core wallet and a separately validating observer.
+# Both follow the project's public P2P node. RPC is confined to the ledger's private subnet.
+x-core: &core
+  image: ${QBIT_NODE_IMAGE:?Set the verified Core image}
+  restart: unless-stopped
+  entrypoint: ["/bin/sh", "-ec", "mkdir -p /var/lib/qbitcoin/payout-wallets && exec qbitd \"$$@\"", "qbitd"]
+  healthcheck:
+    test: ["CMD", "qbit-cli", "-chain=${SWAP_NETWORK}", "-datadir=/var/lib/qbitcoin", "-conf=/run/qbit-node.conf", "getblockcount"]
+    interval: 10s
+    timeout: 5s
+    retries: 6
+  networks: [core-rpc, peers]
+services:
+  qbit-node:
+    <<: *core
+    command: ["-chain=${SWAP_NETWORK}", "-datadir=/var/lib/qbitcoin", "-conf=/run/qbit-node.conf",
+              "-walletdir=/var/lib/qbitcoin/payout-wallets", "-connect=srv-captain--qbit-core-${SWAP_NETWORK}:${QBIT_P2P_PORT}"]
+    volumes:
+      - payout-node:/var/lib/qbitcoin
+      - ./secrets/qbit-node.conf:/run/qbit-node.conf:ro
+  qbit-observer:
+    <<: *core
+    command: ["-chain=${SWAP_NETWORK}", "-datadir=/var/lib/qbitcoin", "-conf=/run/qbit-node.conf",
+              "-disablewallet", "-connect=srv-captain--qbit-core-${SWAP_NETWORK}:${QBIT_P2P_PORT}"]
+    volumes:
+      - observer-node:/var/lib/qbitcoin
+      - ./secrets/qbit-observer.conf:/run/qbit-node.conf:ro
+  signer:
+    networks: [default, core-rpc]
+  watcher:
+    networks: [default, core-rpc]
+  web:
+    networks:
+      default: {}
+      peers:
+        aliases: ["qbit-swap-${SWAP_NETWORK}-api"]
+networks:
+  peers:
+    external: true
+    name: captain-overlay-network
+  core-rpc:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${QBIT_RPC_SUBNET:?Set a dedicated unused private subnet}
+volumes:
+  payout-node:
+  observer-node:

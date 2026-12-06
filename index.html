@@ -3,29 +3,114 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#132b23">
+    <meta name="theme-color" content="#102c23">
     <title>QBIT Swap</title>
-    <link rel="stylesheet" href="/theme.css">
+    <link rel="icon" type="image/png" href="/brand/qbit-icon.png">
+    <link rel="stylesheet" href="/theme.css?v=8233891b30dc">
+    <link rel="stylesheet" href="/swap.css?v=a307ce2b2ea4">
+    <script defer src="/swap.js?v=db2c5d7d48bc"></script>
+    <link rel="stylesheet" href="/brand/layout.css?v=8b657a1a7edf">
+    <script defer src="/brand/layout.js?v=518bcbf3c472"></script>
   </head>
-  <body>
-    <a href="#main" class="skip">Skip to content</a>
-    <header class="topbar">
-      <div class="bar-inner">
-        <a class="brand" href="/" aria-label="Swap home">
-          <span class="mark" aria-hidden="true"></span><b>qbit</b><span class="brand-divider"></span><span>Swap</span>
+  <body class="site">
+    <!-- shared header -->
+    <a href="#main" class="skip site-skip">Skip to content</a>
+    <header class="site-header" id="top" tabindex="-1" data-site-host="swap.postquantumbtc.org">
+      <div class="site-width site-bar">
+        <a class="site-brand" href="https://postquantumbtc.org/" aria-label="QBitcoin home">
+          <img class="brand-logo" src="/brand/qbit-logo.svg" width="104" height="38" alt="">
         </a>
-        <nav class="main-nav" aria-label="Qbitcoin services"><a href="https://explorer.postquantumbtc.org/">Explorer</a><a href="https://wallet.postquantumbtc.org/">Wallet</a><a href="https://swap.postquantumbtc.org/" aria-current="page">Swap</a></nav>
+        <nav class="site-menu" aria-label="QBitcoin services">
+          <a href="https://postquantumbtc.org/">Home</a>
+          <a href="https://explorer.postquantumbtc.org/">Explorer</a>
+          <a href="https://wallet.postquantumbtc.org/">Wallet</a>
+          <a href="#main" aria-current="page">Swap</a>
+        </nav>
+        <a class="site-github" href="https://github.com/postquantumbtc/qbitcoin">GitHub <span aria-hidden="true">↗</span></a>
       </div>
     </header>
+    <!-- end shared header -->
     <main class="wrap" id="main" tabindex="-1">
-      <section class="hero">
-        <h1>QBIT Swap</h1>
-        <p>Swaps are not available yet.</p>
-      </section>
+      <article class="swap-card">
+        <header class="card-heading">
+          <h1>Swap</h1>
+          <div class="network-tools"><a id="other-network" hidden></a><span id="availability" class="network" role="status"><i aria-hidden="true"></i><span>Connecting</span></span></div>
+        </header>
+        <form id="entry">
+          <div class="swap-amounts">
+            <div class="amount-box">
+              <label class="leg-label" for="amount">You pay</label>
+              <div class="amount-row">
+                <input id="amount" aria-label="Amount to send" type="text" inputmode="decimal" autocomplete="off" maxlength="80" placeholder="0" required>
+                <button id="choose-asset" class="asset-pill asset-button" type="button" aria-label="Choose paying token and network" aria-haspopup="dialog" disabled>
+                  <span class="coin" id="pay-icon" data-token="BTC" aria-hidden="true">₿</span>
+                  <strong id="pay-symbol">BTC</strong><span class="chevron" aria-hidden="true"></span>
+                </button>
+              </div>
+              <p id="pay-network" class="network-name"></p>
+            </div>
+            <button type="button" class="direction" id="direction" aria-label="Reverse swap direction" title="Reverse swap direction" disabled>⇅</button>
+            <div class="amount-box">
+              <label class="leg-label" for="receive">You receive</label>
+              <div class="amount-row">
+                <output id="receive" for="amount" aria-live="polite">0</output>
+                <span class="asset-pill fixed-asset" id="qbit-pill">
+                  <img src="/brand/qbit-symbol.svg" width="24" height="24" alt=""><strong>QBIT</strong>
+                </span>
+              </div>
+              <p class="network-name" id="receive-network">Qbitcoin</p>
+            </div>
+          </div>
+          <p id="estimate-error" class="field-error" role="status" hidden></p>
+          <div class="recipient-field">
+            <label for="recipient" id="recipient-label">QBIT receiving address</label>
+            <input id="recipient" type="text" autocomplete="off" spellcheck="false" placeholder="Qbitcoin address" required>
+          </div>
+          <details class="price-info">
+            <summary><span>1 QBIT = 1,000 Satoshi</span><span class="fee">0.1% fee <span class="chevron" aria-hidden="true"></span></span></summary>
+            <p>The estimate includes the swap fee. You pay the sending network fee. The project covers the receiving network fee.</p>
+          </details>
+          <button class="primary" id="quote-button" disabled>Review swap</button>
+        </form>
+        <section id="quote" hidden aria-label="Review your swap">
+          <h2>Review your swap</h2><dl id="quote-details" class="details"></dl>
+          <div class="actions"><button id="edit" class="secondary">Edit</button><button id="accept" class="primary">Accept quote</button></div>
+        </section>
+        <section id="order" hidden aria-label="Track your swap">
+          <h2>Track your swap</h2><p id="order-status" role="status"></p>
+          <div id="instructions" hidden>
+            <img id="qr" width="168" height="168" alt="Deposit address QR code">
+            <label for="deposit">Deposit address</label><input id="deposit" readonly>
+            <button id="copy" class="secondary">Copy address</button>
+          </div>
+          <dl id="order-details" class="details"></dl><div id="transactions"></div>
+          <p class="small">Save this private link to track your order.</p>
+          <div class="actions"><button id="save" class="secondary">Copy tracking link</button><button id="new" class="primary">New swap</button></div>
+        </section>
+        <p id="message" role="alert" hidden></p>
+      </article>
     </main>
-    <footer class="foot"><div class="wrap foot-in">
-      <span class="foot-brand"><i class="mini-mark" aria-hidden="true"></i> Swap</span>
-      <a href="https://postquantumbtc.org/">Qbitcoin ↗</a>
-    </div></footer>
+    <dialog id="asset-dialog" aria-labelledby="asset-heading">
+      <header class="dialog-heading"><h2 id="asset-heading">Select a token</h2>
+        <button type="button" id="close-dialog" aria-label="Close token selector">×</button>
+      </header>
+      <label class="sr" for="asset-search">Search tokens or networks</label>
+      <input id="asset-search" type="search" autocomplete="off" placeholder="Search tokens or networks">
+      <div id="asset-list"></div>
+    </dialog>
+    <!-- shared footer -->
+    <footer class="site-footer">
+      <div class="site-width site-footer-inner">
+        <a class="site-footer-brand" href="https://postquantumbtc.org/">
+          <img src="/brand/qbit-symbol.svg" width="22" height="22" alt="">QBitcoin
+        </a>
+        <nav class="site-references" aria-label="Signature references">
+          <a href="https://bitcoinops.org/en/topics/quantum-resistance/">Bitcoin signature security</a>
+          <a href="https://csrc.nist.gov/pubs/fips/204/final">NIST signature standard</a>
+        </nav>
+        <a class="site-to-top" href="#top">Back to top <span aria-hidden="true">↑</span></a>
+      </div>
+    </footer>
+    <!-- end shared footer -->
   </body>
 </html>

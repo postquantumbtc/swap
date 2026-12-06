@@ -1,0 +1,80 @@
+name: qbit-swap
+x-app: &app
+  image: ${SWAP_IMAGE:-qbit-swap:local}
+  build: .
+  restart: unless-stopped
+  volumes:
+    - ./config:/etc/swap:ro
+x-db-client: &db-client
+  DATABASE_URL: dbname=swap
+  PGHOST: db
+  PGUSER: swap_operator
+  PGPASSWORD: ${SWAP_DB_PASSWORD:?Set SWAP_DB_PASSWORD}
+  SWAP_NETWORK: ${SWAP_NETWORK:-main}
+  SWAP_TEST_REGISTRY: ${SWAP_TEST_REGISTRY:-}
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: swap
+      POSTGRES_USER: swap_operator
+      POSTGRES_PASSWORD: ${SWAP_DB_PASSWORD}
+    volumes:
+      - ledger:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U swap_operator -d swap"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  migrate:
+    <<: *app
+    restart: "no"
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *db-client
+      SWAP_WEB_DB_PASSWORD: ${SWAP_WEB_DB_PASSWORD:?Set SWAP_WEB_DB_PASSWORD}
+    command: ["sh", "-ec", "python -m qbitswap init-db && python -m qbitswap grant-web swap_web"]
+  web:
+    <<: *app
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      <<: *db-client
+      PGUSER: swap_web
+      PGPASSWORD: ${SWAP_WEB_DB_PASSWORD}
+      SWAP_OPEN: ${SWAP_OPEN:-0}
+      SWAP_ORDER_LIMIT_SAT: ${SWAP_ORDER_LIMIT_SAT:-0}
+      SWAP_DAILY_LIMIT_SAT: ${SWAP_DAILY_LIMIT_SAT:-0}
+      SWAP_FEE_RESERVE_SAT: ${SWAP_FEE_RESERVE_SAT:-0}
+      SWAP_MIN_PAYOUT_SAT: ${SWAP_MIN_PAYOUT_SAT:-5673}
+      COINGECKO_PRO_API_KEY: ${COINGECKO_PRO_API_KEY:-}
+    ports:
+      - "127.0.0.1:${SWAP_PORT:-8080}:8080"
+  watcher:
+    <<: *app
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment: *db-client
+    env_file: ./secrets/sources.env
+    command: ["python", "-m", "qbitswap", "watch"]
+  signer:
+    <<: *app
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      <<: *db-client
+      SWAP_SEED_FILE: /run/secrets/source_seed
+      SWAP_FEE_RESERVE_SAT: ${SWAP_FEE_RESERVE_SAT:-0}
+    env_file:
+      - ./secrets/sources.env
+      - ./secrets/signer.env
+    secrets:
+      - source_seed
+    command: ["python", "-m", "qbitswap", "signer"]
+secrets:
+  source_seed:
+    file: ./secrets/source-seed.hex
+volumes:
+  ledger:

@@ -10,6 +10,45 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  settlement:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: postquantumbtc/qbitcoin
+          ref: ee4be034cc18b78ba381e386c6bfe04c45fb5e09
+          path: test-core
+          persist-credentials: false
+      - name: Build regtest-enabled Qbitcoin Core and install Bitcoin Core
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y libboost-dev libsqlite3-dev ninja-build python3-venv
+          cmake -S test-core -B "$RUNNER_TEMP/core" -G Ninja -DBUILD_TESTS=ON -DENABLE_IPC=OFF
+          cmake --build "$RUNNER_TEMP/core" --parallel 3 --target qbitd
+          cd "$RUNNER_TEMP"
+          curl -fsSLO --retry 3 https://bitcoincore.org/bin/bitcoin-core-32.1/bitcoin-32.1-x86_64-linux-gnu.tar.gz
+          echo '61545c17c3120fb7412f896d248b11993af04ec8817aad3649c55b2afb044963  bitcoin-32.1-x86_64-linux-gnu.tar.gz' | sha256sum -c -
+          tar -xzf bitcoin-32.1-x86_64-linux-gnu.tar.gz bitcoin-32.1/bin/bitcoind
+      - name: Exercise order, transfer, signing and recovery paths
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -r requirements.txt pytest
+          BITCOIND="$RUNNER_TEMP/bitcoin-32.1/bin/bitcoind" QBITD="$RUNNER_TEMP/core/bin/qbitd" "$RUNNER_TEMP/venv/bin/python" -m pytest -q tests
   build:
     runs-on: ubuntu-24.04
     steps:
@@ -27,3 +66,4 @@ jobs:
           url=http://$(docker port "$cid" 8080/tcp)
           curl --retry 20 --retry-all-errors --retry-delay 1 --retry-max-time 45 --max-time 5 -fsS "$url/" -o /dev/null || { docker logs "$cid"; exit 1; }
           curl -fsS "$url/" | grep -iF 'swap'
+          curl -fsS "$url/api/v1/assets" | jq -e '(.trading_open == false) and ([.networks[].assets[]] | length == 14)'

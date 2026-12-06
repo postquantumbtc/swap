@@ -2,3 +2,8 @@
 __pycache__/
 *.pyc
 .qbit-team/
+.venv/
+.pytest_cache/
+.env
+.env.*
+secrets/
