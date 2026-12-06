@@ -41,7 +41,6 @@ from .db import (
     lock_treasury,
     order_capacity,
     reverse_capacity,
-    reverse_ready,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,12 +167,13 @@ def assets():
         try:
             with connect() as db:
                 now = timestamp()
-                ready = availability(db, now)["ready_chains"]
+                status = availability(db, now)
+                ready = status["ready_chains"]
                 for k, chain in catalog().items():
                     for a in chain.assets:
                         if (
                             k in ready
-                            and reverse_ready(db, k, a.symbol, now)
+                            and status["qbit_ready"]
                             and asset_capacity(db, k, a, now) > 0
                         ):
                             reverse.add((k, a.symbol))
@@ -286,7 +286,7 @@ def make_quote():
     now = timestamp()
     with connect() as db:
         status = availability(db, now, chain)
-        if reverse and not reverse_ready(db, chain, asset.symbol, now):
+        if reverse and not status["qbit_ready"]:
             raise Problem("QBIT deposits are currently unavailable for this route.", 503)
         rate, updated = cross_rate(asset, now)
         gross, net = (asset_proceeds if reverse else proceeds)(units, asset, rate)
@@ -402,7 +402,7 @@ def accept():
         asset = find_asset(row["chain"], row["symbol"])
         gas = 0
         if reverse:
-            if not reverse_ready(db, row["chain"], asset.symbol, now):
+            if not status["qbit_ready"]:
                 raise Problem("QBIT deposits are currently unavailable for this route.", 503)
             capacity = reverse_capacity(db, row["chain"], asset, row["rate"], now)
             reserve = row["units"]

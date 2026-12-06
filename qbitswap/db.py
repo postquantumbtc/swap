@@ -125,24 +125,6 @@ def reverse_capacity(db, chain, asset, rate, now):
     return min(policy, ((room + 1) * per_unit.denominator - 1) // per_unit.numerator) if room else 0
 
 
-def reverse_ready(db, chain, symbol, now):
-    if (
-        network() == "main"
-        and not db.execute(
-            "SELECT 1 FROM reverse_rehearsals WHERE chain=%s AND symbol=%s", (chain, symbol)
-        ).fetchone()
-    ):
-        return False
-    return bool(
-        db.execute(
-            "SELECT 1 FROM networks WHERE chain='qbit' AND observed>=%s AND NOT incident AND EXISTS "
-            "(SELECT 1 FROM addresses a WHERE a.chain='qbit' AND NOT EXISTS "
-            "(SELECT 1 FROM orders o WHERE o.chain=a.chain AND o.address=a.address))",
-            (now - 120,),
-        ).fetchone()
-    )
-
-
 def availability(db, now=None, chain=None):
     now = timestamp() if now is None else now
     if os.getenv("SWAP_OPEN") != "1":
@@ -152,22 +134,38 @@ def availability(db, now=None, chain=None):
     status = db.execute("SELECT * FROM deployment").fetchone()
     if not status["healthy"] or status["observed"] < now - 120 or status["spendable"] <= 0:
         raise Problem("QBIT treasury funding or block production is unavailable.", 503)
-    routes = {(k, a.symbol) for k, c in catalog().items() for a in c.assets}
-    proved = {(r["chain"], r["symbol"]) for r in db.execute("SELECT * FROM rehearsals")}
-    if network() == "main" and not routes <= proved:
-        raise Problem("Network rehearsals are in progress.", 503)
+    chains = catalog()
+    if network() == "main":
+        routes = {(k, a.symbol) for k, c in chains.items() for a in c.assets}
+        proved = {
+            (r["chain"], r["symbol"])
+            for r in db.execute("SELECT chain,symbol FROM rehearsals JOIN reverse_rehearsals USING(chain,symbol)")
+        }
+        if not routes <= proved:
+            raise Problem("Network rehearsals are in progress.", 503)
     ready = {
         r["chain"]
         for r in db.execute(
-            "SELECT n.chain FROM networks n WHERE n.chain!='qbit' AND observed >= %s AND NOT incident AND EXISTS "
+            "SELECT n.chain FROM networks n WHERE observed >= %s AND NOT incident AND EXISTS "
             "(SELECT 1 FROM addresses a WHERE a.chain=n.chain AND NOT EXISTS "
             "(SELECT 1 FROM orders o WHERE o.chain=a.chain AND o.address=a.address))",
             (now - 120,),
         )
     }
+    status["qbit_ready"] = "qbit" in ready
+    ready.discard("qbit")
     if not status["activated"]:
-        if ready != set(catalog()):
+        if not chains or ready != set(chains):
             raise Problem("Deposit networks are synchronizing.", 503)
+        if network() == "main":
+            if not status["qbit_ready"]:
+                raise Problem("QBIT deposits are synchronizing.", 503)
+            capacity, _ = order_capacity(db, status["spendable"], now)
+            if capacity < int(os.getenv("SWAP_MIN_PAYOUT_SAT", "5673")) or any(
+                asset_capacity(db, k, a, now) < (546 if k == "bitcoin" else 1)
+                for k, c in chains.items() for a in c.assets
+            ):
+                raise Problem("Swap treasuries are awaiting funding.", 503)
         db.execute("UPDATE deployment SET activated=true WHERE NOT activated")
     if not ready or (chain and chain not in ready):
         raise Problem("Deposit networks are synchronizing.", 503)

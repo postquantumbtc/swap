@@ -32,6 +32,12 @@ def wait(fn):
     raise AssertionError("Timed out waiting for a local node.")
 
 
+def mine_blocks(node, count, address):
+    for offset in range(0, count, 4):
+        tip = node.rpc("generatetoaddress", min(4, count - offset), address)[-1]
+    return tip
+
+
 @contextmanager
 def node(binary, path):
     from qbitswap.rpc import Unavailable
@@ -136,12 +142,11 @@ def test_bitcoin_to_qbit_and_full_refund(database, monkeypatch, tmp_path):
         core, keys = Core(), Keys()
         miner = core.wallet("getnewaddress")
         recipient = qbit.rpc("getnewaddress", path="/wallet/recipient")
-        for count in (20, 20, 20, 20, 20, 10):
-            core.rpc("generatetoaddress", count, miner)
+        mine_blocks(core, 110, miner)
         btc_miner = customer("getnewaddress")
 
         def mine(n):
-            tip = first.rpc("generatetoaddress", n, btc_miner)[-1]
+            tip = mine_blocks(first, n, btc_miner)
             wait(lambda: second.rpc("getbestblockhash") == tip)
 
         mine(105)

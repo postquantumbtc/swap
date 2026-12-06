@@ -268,7 +268,7 @@ def test_browser_order_and_private_link(market, tmp_path):
         server.server_close()
 
 
-def test_mainnet_requires_all_fourteen_rehearsals_and_funding(database, monkeypatch, tmp_path):
+def test_mainnet_requires_all_fourteen_rehearsals_and_funding(database, monkeypatch):
     from qbitswap.catalog import catalog
 
     monkeypatch.setenv("SWAP_NETWORK", "main")
@@ -293,7 +293,24 @@ def test_mainnet_requires_all_fourteen_rehearsals_and_funding(database, monkeypa
     assert client.get("/api/v1/assets").json["trading_open"] is False
     with connect() as db:
         db.execute("INSERT INTO rehearsals VALUES(%s,%s,'local test only')", routes[-1])
-    assert client.get("/api/v1/assets").json["trading_open"] is True
+        for chain, symbol in routes[:-1]:
+            db.execute("INSERT INTO reverse_rehearsals VALUES(%s,%s,'local test only')", (chain, symbol))
+            db.execute("INSERT INTO custody_balances VALUES(%s,0,%s,%s,%s)", (chain, symbol, 10**20, now))
+    assert client.get("/api/v1/assets").json["trading_open"] is False
+    with connect() as db:
+        db.execute("INSERT INTO reverse_rehearsals VALUES(%s,%s,'local test only')", routes[-1])
+        db.execute("INSERT INTO addresses VALUES('qbit',1,'test-address')")
+    assert client.get("/api/v1/assets").json["trading_open"] is False
+    with connect() as db:
+        db.execute("INSERT INTO custody_balances VALUES(%s,0,%s,%s,%s)", (*routes[-1], 10**20, now))
+        db.execute("UPDATE networks SET observed=0 WHERE chain='qbit'")
+    assert client.get("/api/v1/assets").json["trading_open"] is False
+    with connect() as db:
+        db.execute("UPDATE networks SET observed=%s WHERE chain='qbit'", (now,))
+    data = client.get("/api/v1/assets").json
+    assert data["trading_open"] and all(
+        n["available"] and all(a["from_qbit_available"] for a in n["assets"]) for n in data["networks"]
+    )
     with connect() as db:
         db.execute("UPDATE networks SET observed=0 WHERE chain='solana'")
     data = client.get("/api/v1/assets").json

@@ -18,7 +18,7 @@ from qbitswap.settlement import monitor_core, process, replenish, replenish_qbit
 from qbitswap.watcher import scan_once
 from qbitswap.web import app
 from solders.transaction import Transaction
-from test_regtest import node, wait
+from test_regtest import mine_blocks, node, wait
 from test_routes import FixtureRPC
 from tronpy.proto import calculate_txid_from_raw_data
 
@@ -138,8 +138,7 @@ def test_source_routes_through_orders_payouts_and_refunds(database, monkeypatch,
         ep.rpc("createwallet", "recipients")
         core = Core()
         mine_to = core.wallet("getnewaddress")
-        for count in (20, 20, 20, 20, 20, 13):
-            core.rpc("generatetoaddress", count, mine_to)
+        mine_blocks(core, 113, mine_to)
         replenish(keys)
         replenish_qbit(core, 32)
         wait(lambda: observer.rpc("getbestblockhash") == ep.rpc("getbestblockhash"))
