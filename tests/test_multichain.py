@@ -24,9 +24,9 @@ from tronpy.proto import calculate_txid_from_raw_data
 
 
 class LedgerEndpoint(FixtureRPC):
-    def __init__(self, chain, keys):
+    def __init__(self, chain, keys, first_time):
         super().__init__(chain, catalog()[chain].assets[0], keys.address(chain, 0), 0)
-        self.blocks = {1: Point(1, "first", timestamp())}
+        self.blocks = {1: Point(1, "first", first_time)}
         self.transfers = []
         self.confirmed = {}
         self.published = set()
@@ -116,7 +116,8 @@ def test_source_routes_through_orders_payouts_and_refunds(database, monkeypatch,
         monkeypatch.setenv(k, v)
     monkeypatch.setattr("qbitswap.web.cross_rate", lambda a, now: (Decimal("0.00001"), now))
     database()
-    pairs = {k: [LedgerEndpoint(k, keys), LedgerEndpoint(k, keys)] for k in catalog()}
+    first_time = timestamp()
+    pairs = {k: [LedgerEndpoint(k, keys, first_time) for _ in range(2)] for k in catalog()}
     monkeypatch.setattr("qbitswap.settlement.readers", lambda k: pairs[k])
 
     def add_block(pair, addr, symbol, amount, txid):

@@ -62,6 +62,8 @@ def node(binary, path):
             "-fallbackfee=0.0001",
             "-txindex=1",
             "-dnsseed=0",
+            f"-bind=127.0.0.1:{peer_port}",
+            "-listenonion=0",
             "-listen=1",
             "-connect=0",
             "-server=1",
