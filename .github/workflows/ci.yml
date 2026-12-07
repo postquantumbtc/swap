@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: postquantumbtc/qbitcoin
-          ref: c19ae8908ad2fe40af6f6620d254820781e621ce
+          ref: 8c7178e6682836acb2797df922c67531c0e86f3c
           path: test-core
           persist-credentials: false
       - name: Build regtest-enabled Qbitcoin Core and install Bitcoin Core
