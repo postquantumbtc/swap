@@ -86,8 +86,8 @@ CHAINS = {
     ),
 }
 QBIT_GENESIS = {
-    "main": "000000001ef6dd17b33c25c1cf163313ecdce3cc82e9ec2f6df9f6505eebf5cd",
-    "aden": "00000000eb71122364b7759ee99ee4063852d4fcbaf2227f4f13616a835bcb89",
+    "main": "000169bc2b6d32eb55db89c448eca396fa8627e225c129345210d9339b3287cf",
+    "aden": "00016e5b9de133f5124d599d9e394cdd2999858249219d88664481649f459870",
     "regtest": "4a727c5d8126acad7cb4ac4dc93ca477aa6801f3bdc65feb9c4e0fd76a0eb1e7",
 }
 
@@ -307,6 +307,6 @@ def registry_id():
     routes = catalog()
     if network() == "aden" and not routes:
         return "aden:awaiting-source-registry:" + QBIT_GENESIS["aden"]
-    # Bind Aden ledgers to the signed chain as well as the external token registry.
-    identity = (network(), routes, QBIT_GENESIS["aden"]) if network() == "aden" else (network(), routes)
+    # Bind each ledger to its Qbitcoin genesis and external token registry.
+    identity = (network(), routes, QBIT_GENESIS[network()])
     return hashlib.sha256(repr(identity).encode()).hexdigest()
