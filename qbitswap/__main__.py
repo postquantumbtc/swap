@@ -241,7 +241,7 @@ def main():
                 ).format(role)
             )
             db.execute(sql.SQL("GRANT INSERT ON quotes,orders TO {}").format(role))
-            db.execute(sql.SQL("GRANT UPDATE(activated) ON deployment TO {}").format(role))
+            db.execute(sql.SQL("GRANT UPDATE(activated,to_qbit_activated) ON deployment TO {}").format(role))
             db.execute(sql.SQL("GRANT SELECT (id,kind,order_id,state,txid) ON outgoing TO {}").format(role))
             return
         print(json.dumps(result, default=str, indent=2))

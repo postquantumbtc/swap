@@ -163,24 +163,21 @@ def assets():
     opened = False
     ready = set()
     reverse = set()
+    configured = catalog()
     if os.getenv("SWAP_OPEN") == "1":
         try:
             with connect() as db:
                 now = timestamp()
                 status = availability(db, now)
                 ready = status["ready_chains"]
-                for k, chain in catalog().items():
-                    for a in chain.assets:
-                        if (
-                            k in ready
-                            and status["qbit_ready"]
-                            and asset_capacity(db, k, a, now) > 0
-                        ):
-                            reverse.add((k, a.symbol))
+                if status["reverse_enabled"] and status["qbit_ready"]:
+                    for k in ready & configured.keys():
+                        for a in configured[k].assets:
+                            if asset_capacity(db, k, a, now) > 0:
+                                reverse.add((k, a.symbol))
             opened = True
         except (Problem, psycopg.Error, KeyError):
             pass
-    configured = catalog()
     chains = [
         {
             "id": k,
@@ -285,7 +282,7 @@ def make_quote():
         raise Problem("Trading is closed.", 503)
     now = timestamp()
     with connect() as db:
-        status = availability(db, now, chain)
+        status = availability(db, now, chain, reverse=reverse)
         if reverse and not status["qbit_ready"]:
             raise Problem("QBIT deposits are currently unavailable for this route.", 503)
         rate, updated = cross_rate(asset, now)
@@ -396,7 +393,7 @@ def accept():
             lock_network(db, name)
         lock_treasury(db)
         now = timestamp()
-        status = availability(db, now, row["chain"])
+        status = availability(db, now, row["chain"], reverse=reverse)
         if now >= row["deadline"] or (row["symbol"] != "BTC" and now - row["priced_at"] > 120):
             raise Problem("This quote expired. Request a new quote.", 409)
         asset = find_asset(row["chain"], row["symbol"])

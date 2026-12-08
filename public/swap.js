@@ -274,7 +274,9 @@ el("new").onclick = () => {
     const network = catalog.networks.find(n => n.available) || catalog.networks[0];
     choose(network, network.assets[0]);
     el("choose-asset").disabled = false;
-    el("direction").disabled = false;
+    const direction = el("direction");
+    direction.disabled = !catalog.networks.some(n => n.assets.some(a => a.from_qbit_available));
+    if (direction.disabled) direction.title = "Swaps from QBIT are currently unavailable";
     if (catalog.network !== "regtest") {
       const link = el("other-network");
       link.hidden = false;

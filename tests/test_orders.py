@@ -72,7 +72,7 @@ def submit(client, q):
     return client.post("/api/v1/orders", json={"quote_id": q["id"]}, headers=headers)
 
 
-def test_reverse_reservations_and_fee_capacity(market):
+def test_reverse_reservations_and_fee_capacity(market, monkeypatch):
     client, original, _ = market
     now = timestamp()
     source = bech32.encode("qbcrt", 2, bytes(range(32)))
@@ -95,6 +95,20 @@ def test_reverse_reservations_and_fee_capacity(market):
         held = db.execute("SELECT reserved,gas_reserved FROM orders").fetchone()
         assert held["reserved"] == 100 * 10**8 and held["gas_reserved"] == 100000
     assert client.post("/api/v1/quotes?preview=1", json=fields).json["limit_message"]
+
+    monkeypatch.setenv("SWAP_MODE", "to_qbit")
+    with connect() as db:
+        db.execute("UPDATE custody_balances SET units=10000000000")
+    assert not client.get("/api/v1/assets").json["networks"][0]["assets"][0]["from_qbit_available"]
+    for path, body in (("/api/v1/quotes?preview=1", fields), ("/api/v1/quotes", payload)):
+        response = client.post(path, json=body)
+        assert response.status_code == 503 and response.json["error"] == "Swaps from QBIT are currently disabled."
+    for q in quotes:
+        retry = submit(client, q)
+        if q["id"] == order["id"]:
+            assert retry.status_code == 200 and retry.json["deposit_address"] == source
+        else:
+            assert retry.status_code == 503 and retry.json["error"] == "Swaps from QBIT are currently disabled."
 
 
 def test_estimate_without_reservation_and_quote_without_refund_address(market):
@@ -220,7 +234,7 @@ def test_late_deposit_after_expiry_and_network_validation(market, monkeypatch):
         assert approve_refund(db, deposit) == approve_refund(db, deposit, payload["refund_address"])
 
 
-def test_browser_order_and_private_link(market, tmp_path):
+def test_browser_order_and_private_link(market, tmp_path, monkeypatch):
     import os
     import threading
 
@@ -230,6 +244,7 @@ def test_browser_order_and_private_link(market, tmp_path):
     if not chrome:
         pytest.skip("Set SWAP_TEST_CHROME for the browser rehearsal.")
     playwright = pytest.importorskip("playwright.sync_api")
+    monkeypatch.setenv("SWAP_MODE", "to_qbit")
     _, payload, _ = market
     server = make_server("127.0.0.1", 0, app, threaded=True)
     thread = threading.Thread(target=server.serve_forever)
@@ -243,6 +258,7 @@ def test_browser_order_and_private_link(market, tmp_path):
             page.goto(f"http://127.0.0.1:{server.server_port}")
             page.get_by_text("1 QBIT = 1,000 Satoshi", exact=True).wait_for()
             page.get_by_role("button", name="Choose paying token and network").click()
+            assert page.locator("#direction").is_disabled()
             page.get_by_role("dialog").get_by_role("button", name="BTC Bitcoin").click()
             page.get_by_label("Amount to send").fill(payload["amount"])
             page.get_by_text("99.9", exact=True).wait_for()
@@ -266,6 +282,50 @@ def test_browser_order_and_private_link(market, tmp_path):
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_mainnet_qbit_only_opening_and_later_bidirectional_gate(database, monkeypatch):
+    from qbitswap.catalog import catalog
+
+    monkeypatch.setenv("SWAP_NETWORK", "main")
+    monkeypatch.setenv("SWAP_OPEN", "1")
+    monkeypatch.setenv("SWAP_MODE", "to_qbit")
+    monkeypatch.setenv("SWAP_ORDER_LIMIT_SAT", str(20000 * 10**8))
+    monkeypatch.setenv("SWAP_DAILY_LIMIT_SAT", str(100000 * 10**8))
+    monkeypatch.setenv("SWAP_FEE_RESERVE_SAT", "150000")
+    database()
+    now = timestamp()
+    with connect() as db:
+        db.execute("UPDATE deployment SET healthy=true, observed=%s, spendable=150000", (now,))
+        db.execute("UPDATE networks SET observed=%s WHERE chain!='qbit'", (now,))
+        for chain in catalog():
+            db.execute("INSERT INTO addresses VALUES(%s,1,'deposit-one'),(%s,2,'deposit-two')", (chain, chain))
+    client = app.test_client()
+    assert not client.get("/api/v1/assets").json["trading_open"]
+    with connect() as db:
+        db.execute("UPDATE deployment SET spendable=%s", (50000 * 10**8,))
+        db.execute("UPDATE networks SET observed=0 WHERE chain='solana'")
+    assert not client.get("/api/v1/assets").json["trading_open"]
+    with connect() as db:
+        db.execute("UPDATE networks SET observed=%s WHERE chain='solana'", (now,))
+    listing = client.get("/api/v1/assets").json
+    assert listing["trading_open"] and all(n["available"] for n in listing["networks"])
+    assert not any(a["from_qbit_available"] for n in listing["networks"] for a in n["assets"])
+    fields = dict(chain="bitcoin", asset="BTC", amount="0.01", recipient=bech32.encode("qbc", 2, bytes(range(32))))
+    quote = client.post("/api/v1/quotes", json=fields)
+    assert quote.status_code == 201 and quote.json["net_qbit"] == "999"
+    assert submit(client, quote.json).status_code == 201
+    with connect() as db:
+        assert db.execute("SELECT activated,to_qbit_activated FROM deployment").fetchone() == {
+            "activated": False, "to_qbit_activated": True
+        }
+        db.execute("UPDATE networks SET observed=0 WHERE chain='solana'")
+    listing = client.get("/api/v1/assets").json
+    assert listing["trading_open"] and {n["id"] for n in listing["networks"] if not n["available"]} == {"solana"}
+    monkeypatch.setenv("SWAP_MODE", "both")
+    assert not client.get("/api/v1/assets").json["trading_open"]
+    monkeypatch.setenv("SWAP_MODE", "unknown")
+    assert not client.get("/api/v1/assets").json["trading_open"]
 
 
 def test_mainnet_requires_all_fourteen_rehearsals_and_funding(database, monkeypatch):

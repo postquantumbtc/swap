@@ -46,6 +46,7 @@ def test_separate_trace_credentials_and_bitcoin_indexes(tmp_path, monkeypatch):
     }
     values.update(
         ADEN_SWAP_ARBITRUM_TRACE_RPC_A="https://arbitrum-one-sepolia.gateway.tatum.io",
+        ADEN_SWAP_BASE_TRACE_RPC_A="https://base-sepolia.gateway.tatum.io",
         TATUM_TESTNET_API_KEY="trace-test-key",
         ADEN_SWAP_BITCOIN_ESPLORA="https://index.example/testnet4/api",
         ADEN_SWAP_BITCOIN_ESPLORA_FALLBACK="https://backup.example/testnet4/api",
@@ -61,6 +62,9 @@ def test_separate_trace_credentials_and_bitcoin_indexes(tmp_path, monkeypatch):
     assert "x-api-key" not in a.http.headers and "x-api-key" not in b.http.headers
     assert a.trace_endpoint.http.headers["x-api-key"] == "trace-test-key" and b.trace_endpoint is None
     assert a.trace_endpoint.interval == 0.5 and a.interval == 0
+    base_a, base_b = providers("base")
+    assert base_a.trace_endpoint.http.headers["x-api-key"] == "trace-test-key"
+    assert "x-api-key" not in base_a.http.headers and "x-api-key" not in base_b.http.headers
 
     duplicate = "https://b.example/another-project"
     source.write_text(source.read_text().replace(values["ADEN_SWAP_ARBITRUM_TRACE_RPC_A"], duplicate))

@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS deployment (
     healthy boolean NOT NULL DEFAULT false,
     activated boolean NOT NULL DEFAULT false
 );
+ALTER TABLE deployment ADD COLUMN IF NOT EXISTS to_qbit_activated boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS networks (
     chain text PRIMARY KEY,
     height bigint,

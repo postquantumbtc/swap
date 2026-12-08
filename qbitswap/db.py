@@ -31,7 +31,7 @@ def initialize():
         db.execute("INSERT INTO deployment(registry) VALUES(%s) ON CONFLICT DO NOTHING", (registry_id(),))
         if network() == "aden" and catalog():
             db.execute(
-                "UPDATE deployment SET registry=%s WHERE registry=%s AND NOT activated AND NOT EXISTS "
+                "UPDATE deployment SET registry=%s WHERE registry=%s AND NOT activated AND NOT to_qbit_activated AND NOT EXISTS "
                 "(SELECT 1 FROM quotes) AND NOT EXISTS (SELECT 1 FROM outgoing)",
                 (registry_id(), "aden:awaiting-source-registry:" + QBIT_GENESIS["aden"]),
             )
@@ -125,17 +125,23 @@ def reverse_capacity(db, chain, asset, rate, now):
     return min(policy, ((room + 1) * per_unit.denominator - 1) // per_unit.numerator) if room else 0
 
 
-def availability(db, now=None, chain=None):
+def availability(db, now=None, chain=None, *, reverse=False):
     now = timestamp() if now is None else now
     if os.getenv("SWAP_OPEN") != "1":
         raise Problem("Trading is closed.", 503)
+    mode = os.getenv("SWAP_MODE", "both")
+    if mode not in ("both", "to_qbit"):
+        raise Problem("Invalid swap mode.", 503)
+    forward_only = mode == "to_qbit"
+    if reverse and forward_only:
+        raise Problem("Swaps from QBIT are currently disabled.", 503)
     limits()
     verify(db)
     status = db.execute("SELECT * FROM deployment").fetchone()
     if not status["healthy"] or status["observed"] < now - 120 or status["spendable"] <= 0:
         raise Problem("QBIT treasury funding or block production is unavailable.", 503)
     chains = catalog()
-    if network() == "main":
+    if network() == "main" and not forward_only:
         routes = {(k, a.symbol) for k, c in chains.items() for a in c.assets}
         proved = {
             (r["chain"], r["symbol"])
@@ -154,22 +160,29 @@ def availability(db, now=None, chain=None):
     }
     status["qbit_ready"] = "qbit" in ready
     ready.discard("qbit")
-    if not status["activated"]:
+    if not status["activated"] and not (forward_only and status["to_qbit_activated"]):
         if not chains or ready != set(chains):
             raise Problem("Deposit networks are synchronizing.", 503)
-        if network() == "main":
+        if forward_only or network() == "main":
+            capacity, _ = order_capacity(db, status["spendable"], now)
+            if capacity < int(os.getenv("SWAP_MIN_PAYOUT_SAT", "5673")):
+                raise Problem("The QBIT payment wallet is awaiting funding.", 503)
+        if network() == "main" and not forward_only:
             if not status["qbit_ready"]:
                 raise Problem("QBIT deposits are synchronizing.", 503)
-            capacity, _ = order_capacity(db, status["spendable"], now)
-            if capacity < int(os.getenv("SWAP_MIN_PAYOUT_SAT", "5673")) or any(
+            if any(
                 asset_capacity(db, k, a, now) < (546 if k == "bitcoin" else 1)
                 for k, c in chains.items() for a in c.assets
             ):
                 raise Problem("Swap treasuries are awaiting funding.", 503)
-        db.execute("UPDATE deployment SET activated=true WHERE NOT activated")
+        if forward_only:
+            db.execute("UPDATE deployment SET to_qbit_activated=true WHERE NOT to_qbit_activated")
+        else:
+            db.execute("UPDATE deployment SET activated=true WHERE NOT activated")
     if not ready or (chain and chain not in ready):
         raise Problem("Deposit networks are synchronizing.", 503)
     status["ready_chains"] = ready
+    status["reverse_enabled"] = not forward_only
     return status
 
 

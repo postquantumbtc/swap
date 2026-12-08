@@ -12,6 +12,7 @@ CHAINS = ("BITCOIN", "ETHEREUM", "BSC", "BASE", "ARBITRUM", "SOLANA", "TRON")
 TATUM_TEST_ENDPOINTS = {
     "https://bitcoin-testnet4.gateway.tatum.io",
     "https://bsc-testnet.gateway.tatum.io",
+    "https://base-sepolia.gateway.tatum.io",
     "https://arbitrum-one-sepolia.gateway.tatum.io",
 }
 
