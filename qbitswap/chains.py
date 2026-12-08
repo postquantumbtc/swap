@@ -1,6 +1,7 @@
 """Read canonical transfers from native chain APIs. Each reader has one provider."""
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -8,7 +9,7 @@ from solders.pubkey import Pubkey
 from tronpy.keys import to_base58check_address
 
 from .catalog import QBIT, QBIT_GENESIS, Chain, catalog, network
-from .rpc import LogRangeError, RPCError, Unavailable
+from .rpc import LogRangeError, RPCError, Unavailable, providers
 
 TRANSFER = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 SPL = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
@@ -437,3 +438,19 @@ def reader(key, endpoint):
         return Bitcoin(key, endpoint)
     cls = {"bitcoin": Bitcoin, "evm": EVM, "solana": Solana, "tron": Tron}[catalog()[key].family]
     return cls(key, endpoint)
+
+
+def readers(chain):
+    return tuple(reader(chain, endpoint) for endpoint in providers(chain))
+
+
+def agree(pair, fn):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = pool.map(fn, pair)
+    if left != right:
+        raise Unavailable("Independent providers disagree.")
+    return left
+
+
+def fresh_block(chain, point, now):
+    return abs(now - point.time) < (4 * 3600 if chain in ("bitcoin", "qbit") else 3600)

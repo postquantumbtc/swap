@@ -16,7 +16,8 @@ from .catalog import (
     network,
     timestamp,
 )
-from .db import connect, initialize, lock_network, protect_asset_reservations, verify
+from .db import connect, initialize, lock_network, verify
+from .settlement import protect_asset_reservations, refresh_account
 
 
 def approve_refund(db, deposit, verified_address=None):
@@ -140,8 +141,15 @@ def import_rehearsals(db, path):
 def main():
     parser = argparse.ArgumentParser(prog="python -m qbitswap", description="Operate the QBIT swap service.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for cmd in ("init-db", "watch", "signer", "status", "review", "inventory", "export-rehearsals"):
+    for cmd in ("init-db", "watch", "signer", "status", "review", "export-rehearsals"):
         sub.add_parser(cmd)
+    inventory = sub.add_parser("inventory")
+    inventory.add_argument(
+        "--refresh", choices=catalog(), metavar="CHAIN", help="Read this account from both source providers."
+    )
+    inventory.add_argument(
+        "--index", type=int, default=0, help="Deposit address index. Zero selects the treasury."
+    )
     sub.add_parser("grant-web").add_argument("role")
     refund = sub.add_parser("approve-refund")
     refund.add_argument("deposit", type=int)
@@ -171,6 +179,13 @@ def main():
             result = {
                 "treasury": db.execute("SELECT * FROM deployment").fetchone(),
                 "networks": db.execute("SELECT * FROM networks ORDER BY chain").fetchall(),
+                "quote_checks": db.execute(
+                    "SELECT chain,requested,height,block_time,valid_until FROM route_checks ORDER BY chain"
+                ).fetchall(),
+                "order_scans": db.execute(
+                    "SELECT chain,state,count(*) AS addresses,min(next_scan) AS next_scan FROM orders "
+                    "GROUP BY chain,state ORDER BY chain,state"
+                ).fetchall(),
                 "outgoing": db.execute(
                     "SELECT id,kind,chain,state,txid FROM outgoing WHERE state!='confirmed' ORDER BY id"
                 ).fetchall(),
@@ -181,6 +196,10 @@ def main():
                 "WHERE canonical AND state='review' ORDER BY id"
             ).fetchall()
         elif args.command == "inventory":
+            if args.refresh:
+                refresh_account(db, args.refresh, args.index)
+            elif args.index:
+                raise Problem("Choose a network with --refresh to look up an address index.")
             result = {
                 "treasuries": db.execute("SELECT * FROM treasuries").fetchall(),
                 "balances": db.execute(
@@ -193,7 +212,7 @@ def main():
             result = {"outgoing_id": approve_refund(db, args.deposit, args.address)}
         elif args.command == "retry-source":
             from .custody import expired_source, source_receipt
-            from .watcher import agree, readers
+            from .chains import agree, readers
 
             job = db.execute("SELECT * FROM outgoing WHERE id=%s FOR UPDATE", (args.outgoing,)).fetchone()
             if not job or job["chain"] == "qbit" or job["state"] not in ("failed", "expired"):
@@ -241,6 +260,7 @@ def main():
                 ).format(role)
             )
             db.execute(sql.SQL("GRANT INSERT ON quotes,orders TO {}").format(role))
+            db.execute(sql.SQL("GRANT SELECT, UPDATE(requested) ON route_checks TO {}").format(role))
             db.execute(sql.SQL("GRANT UPDATE(activated,to_qbit_activated) ON deployment TO {}").format(role))
             db.execute(sql.SQL("GRANT SELECT (id,kind,order_id,state,txid) ON outgoing TO {}").format(role))
             return

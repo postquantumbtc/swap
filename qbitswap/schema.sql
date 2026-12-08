@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     time bigint NOT NULL,
     PRIMARY KEY(chain, height)
 );
+CREATE TABLE IF NOT EXISTS route_checks (
+    chain text PRIMARY KEY REFERENCES networks, requested boolean NOT NULL DEFAULT false,
+    valid_until bigint NOT NULL DEFAULT 0, height bigint, hash text, block_time bigint
+);
 CREATE TABLE IF NOT EXISTS rehearsals (
     chain text NOT NULL, symbol text NOT NULL, evidence text NOT NULL, PRIMARY KEY(chain,symbol)
 );
@@ -49,6 +53,25 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 CREATE INDEX IF NOT EXISTS orders_created ON orders(created);
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS gas_reserved numeric(78,0) NOT NULL DEFAULT 0 CHECK(gas_reserved>=0);
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS start_height bigint;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS start_hash text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS scan_height bigint;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS scan_hash text;
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS next_scan bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS orders_due ON orders(chain,next_scan,scan_height);
+-- The legacy watcher covered every issued address through its committed network checkpoint.
+UPDATE orders o SET scan_height=n.height,scan_hash=n.block_hash FROM networks n
+WHERE o.chain=n.chain AND o.scan_height IS NULL AND n.height IS NOT NULL AND n.block_hash IS NOT NULL;
+CREATE TABLE IF NOT EXISTS order_checkpoints (
+    order_id uuid NOT NULL REFERENCES orders, height bigint NOT NULL, hash text NOT NULL,
+    PRIMARY KEY(order_id,height)
+);
+-- Preserve a known ancestor for independently replaying an address migrated from the shared scanner.
+INSERT INTO order_checkpoints(order_id,height,hash)
+SELECT o.id,c.height,c.hash FROM orders o CROSS JOIN LATERAL
+    (SELECT height,hash FROM checkpoints WHERE chain=o.chain AND height<=o.scan_height ORDER BY height LIMIT 1) c
+WHERE o.start_height IS NULL AND NOT EXISTS (SELECT 1 FROM order_checkpoints p WHERE p.order_id=o.id)
+ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS deposits (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     order_id uuid NOT NULL REFERENCES orders, chain text NOT NULL, reference text NOT NULL,

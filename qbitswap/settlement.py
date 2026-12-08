@@ -5,7 +5,8 @@ import os
 import time
 from decimal import Decimal
 
-from .catalog import asset_proceeds, catalog, display, find_asset, proceeds, timestamp
+from .catalog import Problem, asset_proceeds, catalog, display, find_asset, one_way, proceeds, timestamp
+from .chains import agree, readers
 from .custody import (
     Keys,
     balance,
@@ -14,9 +15,8 @@ from .custody import (
     prepare_source,
     source_receipt,
 )
-from .db import connect, lock_network, lock_treasury, verify
+from .db import asset_capacity, connect, lock_network, lock_treasury, verify
 from .rpc import Core, RateLimited, RPCError, Unavailable
-from .watcher import agree, readers
 
 
 def replenish(keys, count=8):
@@ -96,6 +96,44 @@ def replenish_qbit(core, count=8):
             db.execute("INSERT INTO addresses VALUES('qbit',%s,%s)", (idx, addr))
 
 
+def store_balances(db, chain, idx, addr, pair):
+    for asset in catalog()[chain].assets:
+        amount = agree(pair, lambda r, asset=asset: balance(r.endpoint, chain, addr, asset))
+        db.execute(
+            "INSERT INTO custody_balances VALUES(%s,%s,%s,%s,%s) ON CONFLICT(chain,idx,symbol) "
+            "DO UPDATE SET units=excluded.units,observed=excluded.observed",
+            (chain, idx, asset.symbol, amount, timestamp()),
+        )
+
+
+def refresh_account(db, chain, index=0):
+    lock_network(db, chain)
+    if index == 0:
+        account = db.execute("SELECT address FROM treasuries WHERE chain=%s", (chain,)).fetchone()
+    else:
+        account = db.execute("SELECT address FROM addresses WHERE chain=%s AND idx=%s", (chain, index)).fetchone()
+    if not account:
+        raise Problem("Unknown treasury or deposit address.")
+    pair = readers(chain)
+    for source in pair:
+        source.check()
+    store_balances(db, chain, index, account["address"], pair)
+
+
+def protect_asset_reservations(db, chain, symbol, amount):
+    if chain == "qbit":
+        return
+    if db.execute(
+        "SELECT 1 FROM orders o JOIN quotes q USING(id) WHERE q.direction='from_qbit' "
+        "AND q.chain=%s AND o.reserved>0 LIMIT 1",
+        (chain,),
+    ).fetchone():
+        if one_way():
+            refresh_account(db, chain)
+        if asset_capacity(db, chain, find_asset(chain, symbol), timestamp()) < amount:
+            raise Problem("This transfer would consume funds reserved for an open swap.", 409)
+
+
 def inventory(chain, keys, pair):
     with connect() as db:
         verify(db)
@@ -109,13 +147,7 @@ def inventory(chain, keys, pair):
             )
         )
         for idx, addr in addrs:
-            for asset in catalog()[chain].assets:
-                amount = agree(pair, lambda r: balance(r.endpoint, chain, addr, asset))
-                db.execute(
-                    "INSERT INTO custody_balances VALUES(%s,%s,%s,%s,%s) ON CONFLICT(chain,idx,symbol) "
-                    "DO UPDATE SET units=excluded.units,observed=excluded.observed",
-                    (chain, idx, asset.symbol, amount, timestamp()),
-                )
+            store_balances(db, chain, idx, addr, pair)
 
 
 def confirm_deposit(db, job, pair):
@@ -168,12 +200,17 @@ def confirm_deposit(db, job, pair):
     events = agree(pair, lambda r: sorted(r.scan(row["height"], row["height"], {row["address"]})))
     if not any(
         e.reference == row["reference"]
+        and e.address == row["address"]
+        and e.height == row["height"]
+        and e.time == row["time"]
         and e.amount == row["amount"]
         and e.symbol == row["symbol"]
         and e.hash == row["hash"]
         for e in events
     ):
         raise Unavailable("Deposit could not be verified.")
+    if agree(pair, lambda r: r.point(row["height"])).hash != row["hash"]:
+        raise Unavailable("Deposit block changed during verification.")
 
 
 def prepare_qbit(db, core, job, reserve):
@@ -391,7 +428,7 @@ def audit_qbit(core):
                 db.execute("UPDATE orders SET state='review' WHERE id=%s", (p["order_id"],))
 
 
-def audit_asset_payouts(chain, pair):
+def audit_asset_payouts(chain, pair=None):
     with connect() as db:
         verify(db)
         lock_network(db, chain)
@@ -399,11 +436,26 @@ def audit_asset_payouts(chain, pair):
             "SELECT * FROM outgoing WHERE kind='payout' AND chain=%s AND state='confirmed' AND confirmed>%s",
             (chain, timestamp() - 7 * 86400),
         ).fetchall():
+            if pair is None:
+                pair = readers(chain)
+                for source in pair:
+                    source.check()
             receipt = agree(pair, lambda r: source_receipt(r, job))
             if not receipt or receipt in ("failed", "unverified"):
                 db.execute("UPDATE networks SET incident=true WHERE chain=%s", (chain,))
                 db.execute("UPDATE orders SET state='review' WHERE id=%s", (job["order_id"],))
                 return
+
+
+def maintain_source(chain, keys):
+    if one_way():
+        audit_asset_payouts(chain)
+    else:
+        pair = readers(chain)
+        for source in pair:
+            source.check()
+        inventory(chain, keys, pair)
+        audit_asset_payouts(chain, pair)
 
 
 def run():
@@ -427,11 +479,7 @@ def run():
                         replenish(keys)
                         replenish_qbit(core)
                     else:
-                        pair = readers(chain)
-                        for r in pair:
-                            r.check()
-                        inventory(chain, keys, pair)
-                        audit_asset_payouts(chain, pair)
+                        maintain_source(chain, keys)
                     last_inventory = time.monotonic()
             except Exception as exc:
                 if isinstance(exc, RateLimited):

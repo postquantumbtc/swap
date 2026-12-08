@@ -154,7 +154,7 @@ def providers(key):
     parsed = [urlsplit(url) for url in urls]
     hosts = {(p.hostname or "").rstrip(".") for p in parsed}
     if urls[0].rstrip("/") == urls[1].rstrip("/") or (
-        network() == "main"
+        network() in ("main", "aden")
         and (
             len(hosts) != 2
             or (

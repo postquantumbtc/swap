@@ -16,7 +16,7 @@ from qbitswap.custody import Keys
 from qbitswap.db import connect
 from qbitswap.rpc import Core, Endpoint
 from qbitswap.settlement import monitor_core, process, replenish
-from qbitswap.watcher import readers, scan_once
+from qbitswap.watcher import readers, scan_due, scan_once
 from qbitswap.web import app
 
 
@@ -91,7 +91,7 @@ def node(binary, path):
         proc.stderr.close()
 
 
-def test_bitcoin_to_qbit_and_full_refund(database, monkeypatch, tmp_path):
+def test_bitcoin_to_qbit_and_full_refund(database, monkeypatch, tmp_path, quote_worker):
     btc_bin, qbit_bin = os.getenv("BITCOIND"), os.getenv("QBITD")
     if not btc_bin or not qbit_bin:
         pytest.skip("Set BITCOIND and QBITD for the dual-chain rehearsal.")
@@ -157,7 +157,14 @@ def test_bitcoin_to_qbit_and_full_refund(database, monkeypatch, tmp_path):
         replenish(keys)
         monitor_core(core)
         pair = readers("bitcoin")
-        scan_once("bitcoin", pair)
+        monkeypatch.setenv("SWAP_MODE", "to_qbit")
+        quote_worker()
+        def active_pass():
+            with connect() as db:
+                db.execute("UPDATE orders SET next_scan=0 WHERE chain='bitcoin'")
+            while scan_due("bitcoin", lambda: pair):
+                pass
+
         client = app.test_client()
         assert client.get("/api/v1/assets").json["trading_open"]
 
@@ -187,13 +194,29 @@ def test_bitcoin_to_qbit_and_full_refund(database, monkeypatch, tmp_path):
         o, track = order()
         customer("sendtoaddress", o["deposit_address"], "0.001")
         mine(1)
-        scan_once("bitcoin", pair)
+        active_pass()
         assert track()["state"] == "awaiting"
         mine(5)
-        scan_once("bitcoin", pair)
+        active_pass()
         assert track()["state"] == "verified"
+        # A previously matched deposit and a valid quote cannot authorize a signature on one RPC's word.
+        with monkeypatch.context() as patch:
+            patch.setattr("qbitswap.settlement.readers", lambda chain: pair)
+            patch.setattr(pair[1], "scan", lambda start, end, targets: [])
+            assert not process("qbit", core, keys)
+        with connect() as db:
+            assert db.execute("SELECT state,raw,txid FROM outgoing").fetchone() == {"state":"queued", "raw":None, "txid":None}
+            db.execute("UPDATE outgoing SET retry_after=0")
         assert process("qbit", core, keys)
         prepared = track()["payments"][0]["txid"]
+        # Lose finality on the other provider after signing. The recorded bytes stay off the network.
+        with monkeypatch.context() as patch:
+            patch.setattr("qbitswap.settlement.readers", lambda chain: pair)
+            patch.setattr(pair[0], "head", lambda: 0)
+            assert not process("qbit", core, keys)
+        assert core.rpc("getrawmempool") == [] and track()["payments"][0]["state"] == "prepared"
+        with connect() as db:
+            db.execute("UPDATE outgoing SET retry_after=0")
         original = core.rpc
 
         def lose_reply(method, *args, **kwargs):
@@ -220,7 +243,7 @@ def test_bitcoin_to_qbit_and_full_refund(database, monkeypatch, tmp_path):
         bad, check = order()
         customer("sendtoaddress", bad["deposit_address"], "0.0008")
         mine(6)
-        scan_once("bitcoin", pair)
+        active_pass()
         assert check()["state"] == "review"
         return_address = customer("getnewaddress")
         with connect() as db:
@@ -245,6 +268,8 @@ def test_bitcoin_to_qbit_and_full_refund(database, monkeypatch, tmp_path):
         replenish_qbit(core)
         wait(lambda: observer.rpc("getbestblockhash") == qbit.rpc("getbestblockhash"))
         qpair = readers("qbit")
+        monkeypatch.setenv("SWAP_MODE", "both")
+        scan_once("bitcoin", pair)
         scan_once("qbit", qpair)
         inventory("bitcoin", keys, pair)
         monitor_core(core)

@@ -12,7 +12,6 @@ from .catalog import (
     Problem,
     catalog,
     delivery_fee,
-    find_asset,
     gross_per_unit,
     network,
     registry_id,
@@ -38,6 +37,10 @@ def initialize():
         verify(db)
         for chain in (*catalog(), "qbit"):
             db.execute("INSERT INTO networks(chain) VALUES(%s) ON CONFLICT DO NOTHING", (chain,))
+        db.execute(
+            "INSERT INTO route_checks(chain) SELECT chain FROM networks WHERE chain!='qbit' "
+            "ON CONFLICT DO NOTHING"
+        )
 
 
 def verify(db):
@@ -106,18 +109,6 @@ def asset_capacity(db, chain, asset, now):
     return max(0, balances.get(asset.symbol, 0))
 
 
-def protect_asset_reservations(db, chain, symbol, amount):
-    if chain == "qbit":
-        return
-    if db.execute(
-        "SELECT 1 FROM orders o JOIN quotes q USING(id) WHERE q.direction='from_qbit' "
-        "AND q.chain=%s AND o.reserved>0 LIMIT 1",
-        (chain,),
-    ).fetchone():
-        if asset_capacity(db, chain, find_asset(chain, symbol), timestamp()) < amount:
-            raise Problem("This transfer would consume funds reserved for an open swap.", 409)
-
-
 def reverse_capacity(db, chain, asset, rate, now):
     policy, _ = order_capacity(db, 0, now, reverse=True)
     room = asset_capacity(db, chain, asset, now)
@@ -125,7 +116,7 @@ def reverse_capacity(db, chain, asset, rate, now):
     return min(policy, ((room + 1) * per_unit.denominator - 1) // per_unit.numerator) if room else 0
 
 
-def availability(db, now=None, chain=None, *, reverse=False):
+def availability(db, now=None, chain=None, *, reverse=False, activate=True):
     now = timestamp() if now is None else now
     if os.getenv("SWAP_OPEN") != "1":
         raise Problem("Trading is closed.", 503)
@@ -152,16 +143,16 @@ def availability(db, now=None, chain=None, *, reverse=False):
     ready = {
         r["chain"]
         for r in db.execute(
-            "SELECT n.chain FROM networks n WHERE observed >= %s AND NOT incident AND EXISTS "
+            "SELECT n.chain FROM networks n WHERE (%s OR observed >= %s) AND NOT incident AND EXISTS "
             "(SELECT 1 FROM addresses a WHERE a.chain=n.chain AND NOT EXISTS "
             "(SELECT 1 FROM orders o WHERE o.chain=a.chain AND o.address=a.address))",
-            (now - 120,),
+            (forward_only, now - 120),
         )
     }
-    status["qbit_ready"] = "qbit" in ready
+    status["qbit_ready"] = not forward_only and "qbit" in ready
     ready.discard("qbit")
     if not status["activated"] and not (forward_only and status["to_qbit_activated"]):
-        if not chains or ready != set(chains):
+        if not ready or (not forward_only and ready != set(chains)):
             raise Problem("Deposit networks are synchronizing.", 503)
         if forward_only or network() == "main":
             capacity, _ = order_capacity(db, status["spendable"], now)
@@ -175,9 +166,9 @@ def availability(db, now=None, chain=None, *, reverse=False):
                 for k, c in chains.items() for a in c.assets
             ):
                 raise Problem("Swap treasuries are awaiting funding.", 503)
-        if forward_only:
+        if activate and forward_only:
             db.execute("UPDATE deployment SET to_qbit_activated=true WHERE NOT to_qbit_activated")
-        else:
+        elif activate:
             db.execute("UPDATE deployment SET activated=true WHERE NOT activated")
     if not ready or (chain and chain not in ready):
         raise Problem("Deposit networks are synchronizing.", 503)

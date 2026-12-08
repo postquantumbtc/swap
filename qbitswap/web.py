@@ -28,6 +28,7 @@ from .catalog import (
     find_asset,
     max_payment_units,
     network,
+    one_way,
     proceeds,
     timestamp,
 )
@@ -42,6 +43,7 @@ from .db import (
     order_capacity,
     reverse_capacity,
 )
+from .readiness import cached_point, request_point
 
 ROOT = Path(__file__).resolve().parents[1]
 app = Flask(__name__, static_folder=None)
@@ -280,8 +282,12 @@ def make_quote():
     )
     if os.getenv("SWAP_OPEN") != "1":
         raise Problem("Trading is closed.", 503)
-    now = timestamp()
+    if one_way():
+        with connect() as db:
+            availability(db, timestamp(), chain, reverse=reverse, activate=False)
+        request_point(chain)
     with connect() as db:
+        now = timestamp()
         status = availability(db, now, chain, reverse=reverse)
         if reverse and not status["qbit_ready"]:
             raise Problem("QBIT deposits are currently unavailable for this route.", 503)
@@ -389,6 +395,12 @@ def accept():
             return jsonify(order_view(db, row))
         reverse = row["direction"] == "from_qbit"
         deposit_chain = "qbit" if reverse else row["chain"]
+        if one_way():
+            now = timestamp()
+            availability(db, now, row["chain"], reverse=reverse, activate=False)
+            if now >= row["deadline"] or (row["symbol"] != "BTC" and now - row["priced_at"] > 120):
+                raise Problem("This quote expired. Request a new quote.", 409)
+            request_point(deposit_chain)
         for name in sorted({row["chain"], deposit_chain}):
             lock_network(db, name)
         lock_treasury(db)
@@ -418,9 +430,20 @@ def accept():
         ).fetchone()
         if not addr:
             raise Problem("Deposit address pool is replenishing.", 503)
+        if one_way():
+            point = cached_point(db, deposit_chain)
+            if point is None:
+                raise Problem("The deposit network check expired. Retry the order.", 503)
+            height, block_hash = point.height, point.hash
+        else:
+            checkpoint = db.execute(
+                "SELECT height,block_hash FROM networks WHERE chain=%s", (deposit_chain,)
+            ).fetchone()
+            height, block_hash = checkpoint["height"], checkpoint["block_hash"]
         db.execute(
-            "INSERT INTO orders(id,chain,address,created,reserved,state,gas_reserved) VALUES(%s,%s,%s,%s,%s,'awaiting',%s)",
-            (order_id, deposit_chain, addr["address"], now, reserve, gas),
+            "INSERT INTO orders(id,chain,address,created,reserved,state,gas_reserved,start_height,start_hash,scan_height,scan_hash) "
+            "VALUES(%s,%s,%s,%s,%s,'awaiting',%s,%s,%s,%s,%s)",
+            (order_id, deposit_chain, addr["address"], now, reserve, gas, height, block_hash, height, block_hash),
         )
         return jsonify(order_view(db, row)), 201
 

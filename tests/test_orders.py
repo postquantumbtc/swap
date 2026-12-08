@@ -2,69 +2,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from embit import bech32
+
+from conftest import Source
 from qbitswap.__main__ import approve_refund
 from qbitswap.catalog import Problem, timestamp
 from qbitswap.chains import Point, Transfer
-from qbitswap.custody import Keys
 from qbitswap.db import connect
 from qbitswap.rpc import Unavailable
-from qbitswap.settlement import replenish
 from qbitswap.watcher import scan_once
 from qbitswap.web import app
-
-
-class Source:
-    step = 16
-
-    def __init__(self, now):
-        self.blocks = {10: Point(10, "start", now)}
-        self.events = []
-
-    def check(self):
-        pass
-
-    def point(self, height):
-        return self.blocks[height]
-
-    def expiry_watermark(self, point):
-        return point.time
-
-    def head(self):
-        return max(self.blocks)
-
-    def scan(self, start, end, targets):
-        return [e for e in self.events if start <= e.height <= end and e.address in targets]
-
-
-@pytest.fixture
-def market(database, monkeypatch, tmp_path):
-    monkeypatch.setenv("SWAP_NETWORK", "regtest")
-    database()
-    for key, val in {
-        "SWAP_OPEN": "1",
-        "SWAP_ORDER_LIMIT_SAT": "20000000000",
-        "SWAP_DAILY_LIMIT_SAT": "40000000000",
-        "SWAP_FEE_RESERVE_SAT": "50000",
-    }.items():
-        monkeypatch.setenv(key, val)
-    seed = tmp_path / "seed"
-    seed.write_text(bytes(range(64)).hex())
-    monkeypatch.setenv("SWAP_SEED_FILE", str(seed))
-    keys = Keys()
-    replenish(keys)
-    now = timestamp()
-    pair = [Source(now), Source(now)]
-    scan_once("bitcoin", pair)
-    with connect() as db:
-        db.execute("UPDATE deployment SET spendable=10000000000,healthy=true,observed=%s", (now,))
-    payload = {
-        "asset": "BTC",
-        "chain": "bitcoin",
-        "amount": "0.001",
-        "refund_address": keys.address("bitcoin", 9),
-        "recipient": bech32.encode("qbcrt", 2, bytes(range(32))),
-    }
-    return app.test_client(), payload, pair
 
 
 def submit(client, q):
@@ -234,7 +180,7 @@ def test_late_deposit_after_expiry_and_network_validation(market, monkeypatch):
         assert approve_refund(db, deposit) == approve_refund(db, deposit, payload["refund_address"])
 
 
-def test_browser_order_and_private_link(market, tmp_path, monkeypatch):
+def test_browser_order_and_private_link(market, tmp_path, monkeypatch, quote_worker):
     import os
     import threading
 
@@ -245,7 +191,8 @@ def test_browser_order_and_private_link(market, tmp_path, monkeypatch):
         pytest.skip("Set SWAP_TEST_CHROME for the browser rehearsal.")
     playwright = pytest.importorskip("playwright.sync_api")
     monkeypatch.setenv("SWAP_MODE", "to_qbit")
-    _, payload, _ = market
+    _, payload, pair = market
+    quote_worker(lambda chain: pair)
     server = make_server("127.0.0.1", 0, app, threaded=True)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
@@ -284,7 +231,7 @@ def test_browser_order_and_private_link(market, tmp_path, monkeypatch):
         server.server_close()
 
 
-def test_mainnet_qbit_only_opening_and_later_bidirectional_gate(database, monkeypatch):
+def test_mainnet_qbit_only_opening_and_later_bidirectional_gate(database, monkeypatch, quote_worker):
     from qbitswap.catalog import catalog
 
     monkeypatch.setenv("SWAP_NETWORK", "main")
@@ -297,17 +244,13 @@ def test_mainnet_qbit_only_opening_and_later_bidirectional_gate(database, monkey
     now = timestamp()
     with connect() as db:
         db.execute("UPDATE deployment SET healthy=true, observed=%s, spendable=150000", (now,))
-        db.execute("UPDATE networks SET observed=%s WHERE chain!='qbit'", (now,))
         for chain in catalog():
             db.execute("INSERT INTO addresses VALUES(%s,1,'deposit-one'),(%s,2,'deposit-two')", (chain, chain))
     client = app.test_client()
     assert not client.get("/api/v1/assets").json["trading_open"]
     with connect() as db:
         db.execute("UPDATE deployment SET spendable=%s", (50000 * 10**8,))
-        db.execute("UPDATE networks SET observed=0 WHERE chain='solana'")
-    assert not client.get("/api/v1/assets").json["trading_open"]
-    with connect() as db:
-        db.execute("UPDATE networks SET observed=%s WHERE chain='solana'", (now,))
+    quote_worker(lambda chain: [Source(now), Source(now)])
     listing = client.get("/api/v1/assets").json
     assert listing["trading_open"] and all(n["available"] for n in listing["networks"])
     assert not any(a["from_qbit_available"] for n in listing["networks"] for a in n["assets"])
@@ -319,7 +262,7 @@ def test_mainnet_qbit_only_opening_and_later_bidirectional_gate(database, monkey
         assert db.execute("SELECT activated,to_qbit_activated FROM deployment").fetchone() == {
             "activated": False, "to_qbit_activated": True
         }
-        db.execute("UPDATE networks SET observed=0 WHERE chain='solana'")
+        db.execute("UPDATE networks SET incident=true WHERE chain='solana'")
     listing = client.get("/api/v1/assets").json
     assert listing["trading_open"] and {n["id"] for n in listing["networks"] if not n["available"]} == {"solana"}
     monkeypatch.setenv("SWAP_MODE", "both")

@@ -92,6 +92,10 @@ QBIT_GENESIS = {
 }
 
 
+def one_way():
+    return os.getenv("SWAP_MODE") == "to_qbit"
+
+
 def network():
     name = os.getenv("SWAP_NETWORK", "main")
     if name not in QBIT_GENESIS:
