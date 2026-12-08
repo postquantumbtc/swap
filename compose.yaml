@@ -57,7 +57,11 @@ services:
     depends_on:
       migrate: {condition: service_completed_successfully}
     environment: *db-client
-    env_file: ./secrets/sources.env
+    env_file:
+      - ./secrets/sources.env
+      - path: ./secrets/external-rpc.env
+        required: false
+        format: raw
     command: ["python", "-m", "qbitswap", "watch"]
   signer:
     <<: *app
@@ -70,6 +74,9 @@ services:
     env_file:
       - ./secrets/sources.env
       - ./secrets/signer.env
+      - path: ./secrets/external-rpc.env
+        required: false
+        format: raw
     secrets:
       - source_seed
     command: ["python", "-m", "qbitswap", "signer"]

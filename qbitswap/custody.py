@@ -21,7 +21,13 @@ from tronpy.keys import PrivateKey, to_hex_address
 from tronpy.proto import calculate_txid_from_raw_data
 
 from .catalog import bitcoin_network, catalog, find_asset, network, timestamp
-from .chains import ASSOCIATED, SPL, ata
+from .chains import (
+    ASSOCIATED,
+    SOLANA_MAX_TRANSACTION_VERSION,
+    SPL,
+    ata,
+    finalized_state,
+)
 from .rpc import RPCError, Unavailable
 
 
@@ -313,7 +319,7 @@ def expired_source(r, job):
             and r.endpoint.rpc(
                 "getTransaction",
                 job["txid"],
-                {"commitment": "finalized", "maxSupportedTransactionVersion": 0},
+                {"commitment": "finalized", "maxSupportedTransactionVersion": SOLANA_MAX_TRANSACTION_VERSION},
             )
             is None
         )
@@ -351,9 +357,7 @@ def balance(ep, chain, addr, asset):
         return int(reply["constant_result"][0], 16)
     if asset.contract:
         return int(
-            ep.rpc(
-                "eth_call", {"to": asset.contract, "data": "0x70a08231" + addr[2:].zfill(64)}, "finalized"
-            ),
+            finalized_state(ep, "eth_call", {"to": asset.contract, "data": "0x70a08231" + addr[2:].zfill(64)}),
             16,
         )
-    return int(ep.rpc("eth_getBalance", addr, "finalized"), 16)
+    return int(finalized_state(ep, "eth_getBalance", addr), 16)

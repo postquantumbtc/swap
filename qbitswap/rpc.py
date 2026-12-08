@@ -1,9 +1,10 @@
 import json
 import os
+import threading
 import time
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
-from math import ceil
+from math import ceil, isfinite
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -34,18 +35,63 @@ class RPCError(Unavailable):
         self.code = code
 
 
+class LogRangeError(RPCError):
+    """The provider requires a smaller eth_getLogs block range."""
+
+
+class RequestPacer:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.next_request = 0
+        self.retry_at = 0
+
+    def wait(self, interval):
+        with self.lock:
+            now = time.monotonic()
+            if self.retry_at > now:
+                raise RateLimited(ceil(self.retry_at - now))
+            if self.next_request > now:
+                time.sleep(self.next_request - now)
+            self.next_request = time.monotonic() + interval
+
+    def defer(self, seconds):
+        with self.lock:
+            self.retry_at = max(self.retry_at, time.monotonic() + seconds)
+
+
+_provider_pacers = {}
+
+
 class Endpoint:
-    def __init__(self, url, headers=None, auth=None):
+    def __init__(self, url, headers=None, auth=None, interval=0):
         self.url = url.rstrip("/")
         self.http = requests.Session()
         self.http.headers.update(headers or {})
         self.http.auth = auth
+        if not isfinite(interval) or interval < 0:
+            raise ValueError("RPC request intervals must be finite and nonnegative.")
+        self.interval = interval
+        self.pacer = None
+        if interval:
+            host = urlsplit(url).hostname
+            group = "gateway.tatum.io" if host.endswith(".gateway.tatum.io") else host
+            self.pacer = _provider_pacers.setdefault(group, RequestPacer())
 
     def post(self, path, payload):
+        if self.pacer:
+            self.pacer.wait(self.interval)
         try:
             reply = self.http.post(self.url + path, json=payload, timeout=(5, 35), allow_redirects=False)
             if reply.status_code == 429:
-                raise RateLimited(reply.headers.get("Retry-After"))
+                limit = RateLimited(reply.headers.get("Retry-After"))
+                if self.pacer:
+                    self.pacer.defer(limit.retry_after)
+                raise limit
+            if reply.status_code == 403 and isinstance(payload, dict) and "method" in payload:
+                body = reply.json()
+                error = body.get("error") if isinstance(body, dict) else None
+                if isinstance(error, dict) and isinstance(error.get("code"), int):
+                    raise RPCError(payload["method"], error["code"])
             if reply.status_code not in (200, 400, 500):
                 raise Unavailable(f"Upstream HTTP {reply.status_code}.")
             return reply.json(parse_float=Decimal)
@@ -55,12 +101,20 @@ class Endpoint:
     def rpc(self, method, *params, path=""):
         reply = self.post(path, {"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)})
         if reply.get("error"):
-            raise RPCError(method, reply["error"].get("code"))
+            error = reply["error"]
+            message = str(error.get("message", "")).lower()
+            if method == "eth_getLogs" and any(
+                term in message for term in ("block range", "ranges over", "too many results", "query returned more than")
+            ):
+                raise LogRangeError(method, error.get("code"))
+            raise RPCError(method, error.get("code"))
         if "result" not in reply:
             raise Unavailable(f"Incomplete {method} response.")
         return reply["result"]
 
     def batch(self, calls):
+        if self.pacer:
+            return [self.rpc(method, *params) for method, params in calls]
         output = []
         for start in range(0, len(calls), 50):
             chunk = calls[start : start + 50]
@@ -75,6 +129,8 @@ class Endpoint:
                 raise Unavailable("Incomplete RPC batch.")
             items = {r["id"]: r for r in reply}
             for i, (method, _) in enumerate(chunk):
+                if i in items and isinstance(items[i].get("error"), dict):
+                    raise RPCError(method, items[i]["error"].get("code"))
                 if i not in items or "result" not in items[i] or items[i].get("error"):
                     raise Unavailable(f"Incomplete {method} result.")
                 output.append(items[i]["result"])
@@ -97,7 +153,11 @@ def providers(key):
     ):
         raise Unavailable("Configure two independent source RPC providers.")
     return tuple(
-        Endpoint(url, json.loads(os.getenv(prefix + "HEADERS_" + side, "{}")))
+        Endpoint(
+            url,
+            json.loads(os.getenv(prefix + "HEADERS_" + side, "{}")),
+            interval=float(os.getenv(prefix + "INTERVAL_" + side, "0")),
+        )
         for url, side in zip(urls, ("A", "B"))
     )
 

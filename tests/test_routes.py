@@ -15,9 +15,9 @@ from qbitswap.catalog import (
     display,
     proceeds,
 )
-from qbitswap.chains import TRANSFER, ata, reader
+from qbitswap.chains import TRANSFER, ata, finalized_state, reader
 from qbitswap.custody import Keys, prepare_source
-from qbitswap.rpc import Endpoint, RateLimited, Unavailable
+from qbitswap.rpc import Endpoint, LogRangeError, RateLimited, RPCError, Unavailable
 from qbitswap.watcher import agree
 from solders.hash import Hash
 from solders.transaction import Transaction
@@ -37,6 +37,38 @@ def test_rpc_rate_limit_carries_provider_retry_delay(monkeypatch, header, wait):
     with pytest.raises(RateLimited) as problem:
         endpoint.rpc("getblockcount")
     assert problem.value.retry_after == wait
+
+
+def test_paced_reads_share_provider_quota_and_propagate_cooldown(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("qbitswap.rpc.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("qbitswap.rpc.time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr("qbitswap.rpc._provider_pacers", {})
+    a = Endpoint("https://first.gateway.tatum.io", interval=0.5)
+    b = Endpoint("https://second.gateway.tatum.io", interval=0.5)
+    calls = []
+
+    def ok(url, json, **kwargs):
+        calls.append((json["method"], clock[0]))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"id":1,"result":"0x1"}'
+        return response
+
+    monkeypatch.setattr(a.http, "post", ok)
+    monkeypatch.setattr(b.http, "post", ok)
+    assert a.batch([("first", []), ("second", [])]) == ["0x1", "0x1"]
+    assert b.rpc("third") == "0x1"
+    assert calls == [("first", 100.0), ("second", 100.5), ("third", 101.0)]
+    limited = requests.Response()
+    limited.status_code = 429
+    limited.headers["Retry-After"] = "10"
+    monkeypatch.setattr(a.http, "post", lambda *args, **kwargs: limited)
+    with pytest.raises(RateLimited):
+        a.rpc("fourth")
+    with pytest.raises(RateLimited) as cooldown:
+        b.rpc("fifth")
+    assert cooldown.value.retry_after == 10 and len(calls) == 3
 
 
 @pytest.fixture
@@ -151,7 +183,7 @@ class FixtureRPC:
             )
             return {
                 "slot": 101,
-                "transaction": {"message": {"accountKeys": [{"pubkey": pub}]}},
+                "transaction": {"signatures": [self.sig], "message": {"accountKeys": [{"pubkey": pub}]}},
                 "meta": {
                     "err": "failed" if self.error else None,
                     "preBalances": [10],
@@ -260,6 +292,131 @@ def test_dual_provider_transfers_and_refund_signatures(keys, chain, asset):
         assert value.get("amount", units) == units
         if asset.contract:
             assert value["data"] == "a9059cbb" + to_hex_address(dest)[2:].zfill(64) + f"{units:064x}"
+
+
+def test_transaction_traces_require_a_complete_canonical_block(keys, monkeypatch):
+    dest = keys.address("bsc", 1)
+    endpoint = FixtureRPC("bsc", CHAINS["bsc"].assets[0], dest, 123)
+    r = reader("bsc", endpoint)
+    expected = list(r.scan(101, 101, {dest}))
+    rpc = endpoint.rpc
+    block = rpc("eth_getBlockByNumber", "0x65", False)
+    frame = rpc("debug_traceBlockByHash", block["hash"], {})[0]["result"]
+    block_error = -32601
+    by_number = False
+
+    def dispatch(method, *args):
+        if method == "debug_traceBlockByHash":
+            raise RPCError(method, block_error)
+        if method == "debug_traceBlockByNumber":
+            if by_number:
+                return [{"txHash": endpoint.sig, "result": frame}]
+            raise RPCError(method, -32601)
+        return rpc(method, *args)
+
+    def batch(calls):
+        assert calls == [("debug_traceTransaction", [endpoint.sig, {"tracer": "callTracer"}])]
+        return [frame]
+
+    monkeypatch.setattr(endpoint, "rpc", dispatch)
+    monkeypatch.setattr(endpoint, "batch", batch, raising=False)
+    assert list(r.scan(101, 101, {dest})) == expected
+    with pytest.raises(Unavailable, match="changed"):
+        next(iter(r.block_traces(dict(block, hash="different"))))
+    monkeypatch.setattr(endpoint, "batch", lambda calls: [])
+    with pytest.raises(Unavailable, match="Incomplete"):
+        list(r.scan(101, 101, {dest}))
+    by_number = True
+    assert list(r.scan(101, 101, {dest})) == expected
+    with pytest.raises(Unavailable, match="changed"):
+        r.block_traces(dict(block, hash="different"))
+    block_error = -32000
+    with pytest.raises(RPCError):
+        list(r.scan(101, 101, {dest}))
+
+
+def test_finalized_state_retries_at_the_same_canonical_height(monkeypatch):
+    ep = Endpoint("https://example.invalid")
+    changed = False
+    error = -32602
+    calls = []
+
+    def rpc(method, *params):
+        calls.append((method, *params))
+        if method == "eth_getBalance":
+            if params[-1] == "finalized":
+                raise RPCError(method, error)
+            assert params[-1] == "0x65"
+            return "0x12"
+        assert method == "eth_getBlockByNumber"
+        return {"number": "0x65", "hash": "other" if changed and params[0] == "0x65" else "original"}
+
+    monkeypatch.setattr(ep, "rpc", rpc)
+    assert finalized_state(ep, "eth_getBalance", "address") == "0x12"
+    changed = True
+    with pytest.raises(Unavailable, match="changed"):
+        finalized_state(ep, "eth_getBalance", "address")
+    error = -16401
+    calls.clear()
+    with pytest.raises(RPCError):
+        finalized_state(ep, "eth_getBalance", "address")
+    assert calls == [("eth_getBalance", "address", "finalized")]
+
+
+def test_restricted_rpc_and_log_ranges(monkeypatch):
+    endpoint = Endpoint("https://example.invalid")
+    denied = requests.Response()
+    denied.status_code = 403
+    denied._content = b'{"error":{"code":-32012,"message":"Method unavailable"}}'
+    monkeypatch.setattr(endpoint.http, "post", lambda *args, **kwargs: denied)
+    with pytest.raises(RPCError) as error:
+        endpoint.rpc("debug_traceBlockByHash", "sample", {"tracer": "callTracer"})
+    assert error.value.code == -32012
+
+    covered = []
+
+    def query(path, payload):
+        params = payload["params"][0]
+        start, end = (int(params[k], 16) for k in ("fromBlock", "toBlock"))
+        assert params["topics"][2] == ["recipient"]
+        if end - start + 1 > 100:
+            return {"error": {"code": 35, "message": "ranges over 100 blocks are not supported"}}
+        covered.extend(range(start, end + 1))
+        return {"result": [end]}
+
+    monkeypatch.setattr(endpoint, "post", query)
+    r = reader("base", endpoint)
+    assert list(r.token_logs(1, 256, ["recipient"])) == [64, 128, 192, 256]
+    assert covered == list(range(1, 257))
+    monkeypatch.setattr(endpoint, "post", lambda *_: {"error": {"code": 35, "message": "block range limit"}})
+    with pytest.raises(LogRangeError):
+        list(r.token_logs(1, 1, ["recipient"]))
+
+
+@pytest.mark.parametrize("asset", CHAINS["solana"].assets, ids=lambda a: a.symbol)
+def test_solana_v1_deposits(keys, monkeypatch, asset):
+    dest = keys.address("solana", 1)
+    endpoint = FixtureRPC("solana", asset, dest, 421)
+    rpc = endpoint.rpc
+    correct_signature = True
+
+    def v1(method, *args):
+        result = rpc(method, *args)
+        if method in ("getBlock", "getTransaction"):
+            assert args[-1]["maxSupportedTransactionVersion"] == 1
+        if method == "getTransaction":
+            result["version"] = 1
+            if not correct_signature:
+                result["transaction"]["signatures"] = ["different"]
+        return result
+
+    monkeypatch.setattr(endpoint, "rpc", v1)
+    r = reader("solana", endpoint)
+    events = list(r.scan(101, 101, {dest}))
+    assert [(e.address, e.symbol, e.amount) for e in events] == [(dest, asset.symbol, 421)]
+    correct_signature = False
+    with pytest.raises(Unavailable):
+        list(r.scan(101, 101, {dest}))
 
 
 def test_price_and_input_boundaries(monkeypatch):

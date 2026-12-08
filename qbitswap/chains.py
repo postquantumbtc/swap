@@ -8,11 +8,12 @@ from solders.pubkey import Pubkey
 from tronpy.keys import to_base58check_address
 
 from .catalog import QBIT, QBIT_GENESIS, Chain, catalog, network
-from .rpc import Unavailable
+from .rpc import LogRangeError, RPCError, Unavailable
 
 TRANSFER = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 SPL = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
 ASSOCIATED = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+SOLANA_MAX_TRANSACTION_VERSION = 1
 
 
 def ata(owner, mint):
@@ -102,11 +103,28 @@ class Bitcoin(Reader):
                         )
 
 
+def finalized_state(endpoint, method, *params):
+    try:
+        return endpoint.rpc(method, *params, "finalized")
+    except RPCError as exc:
+        if exc.code not in (-32602, -32000):
+            raise
+    # Some state backends accept an explicit height but reject the finalized tag.
+    block = endpoint.rpc("eth_getBlockByNumber", "finalized", False)
+    if not block:
+        raise Unavailable("Finalized EVM block unavailable.")
+    result = endpoint.rpc(method, *params, block["number"])
+    canonical = endpoint.rpc("eth_getBlockByNumber", block["number"], False)
+    if not canonical or canonical["hash"] != block["hash"]:
+        raise Unavailable("Finalized EVM state changed during lookup.")
+    return result
+
+
 class EVM(Reader):
     step = 256
 
     def decimals(self, contract):
-        return int(self.endpoint.rpc("eth_call", {"to": contract, "data": "0x313ce567"}, "finalized"), 16)
+        return int(finalized_state(self.endpoint, "eth_call", {"to": contract, "data": "0x313ce567"}), 16)
 
     def identity(self):
         return str(int(self.endpoint.rpc("eth_chainId"), 16))
@@ -155,19 +173,74 @@ class EVM(Reader):
 
         return changed(start, end, states(start - 1, targets), states(end, targets))
 
+    def block_traces(self, block):
+        txids = block["transactions"]
+        tracer = {"tracer": "callTracer"}
+        methods = (("debug_traceBlockByHash", block["hash"]), ("debug_traceBlockByNumber", block["number"]))
+        for method, ref in methods:
+            try:
+                rows = self.endpoint.rpc(method, ref, tracer)
+            except RPCError as exc:
+                if exc.code == -32012:  # This plan offers transaction tracing.
+                    break
+                if exc.code in (-32601, -32004) or (
+                    method == "debug_traceBlockByNumber" and exc.code == -32000
+                ):
+                    continue
+                raise
+            if not isinstance(rows, list) or len(rows) != len(txids):
+                raise Unavailable("Incomplete native transfer traces.")
+            if any(
+                not isinstance(row, dict) or row.get("error") or row.get("txHash", txid) != txid
+                or not isinstance(row.get("result"), dict) or not row["result"].get("type")
+                for txid, row in zip(txids, rows)
+            ):
+                raise Unavailable("Native transfer trace unavailable.")
+            if method == "debug_traceBlockByNumber":
+                self.verify_trace_block(block)
+            return zip(txids, [row["result"] for row in rows])
+
+        frames = []
+        for offset in range(0, len(txids), 10):
+            chunk = txids[offset : offset + 10]
+            batch = self.endpoint.batch([("debug_traceTransaction", [txid, tracer]) for txid in chunk])
+            if len(batch) != len(chunk) or any(not isinstance(f, dict) or not f.get("type") for f in batch):
+                raise Unavailable("Incomplete native transaction traces.")
+            frames.extend(batch)
+        self.verify_trace_block(block)
+        return zip(txids, frames)
+
+    def verify_trace_block(self, block):
+        final = self.endpoint.rpc("eth_getBlockByNumber", block["number"], False)
+        if not final or final["hash"] != block["hash"] or final["transactions"] != block["transactions"]:
+            raise Unavailable("Source block changed during transaction tracing.")
+
+    def token_logs(self, start, end, recipients):
+        query = {
+            "fromBlock": hex(start),
+            "toBlock": hex(end),
+            "address": list(self.tokens),
+            "topics": ["0x" + TRANSFER, None, recipients],
+        }
+        try:
+            logs = self.endpoint.rpc("eth_getLogs", query)
+        except LogRangeError:
+            if start == end:
+                raise
+            mid = (start + end) // 2
+            yield from self.token_logs(start, mid, recipients)
+            yield from self.token_logs(mid + 1, end, recipients)
+        else:
+            yield from logs
+
     def scan(self, start, end, targets):
         rpc = self.endpoint.rpc
         for height in self.active_blocks(start, end, targets):
             block = rpc("eth_getBlockByNumber", hex(height), False)
             point = Point(height, block["hash"], int(block["timestamp"], 16))
             if block["transactions"]:
-                traces = rpc("debug_traceBlockByHash", point.hash, {"tracer": "callTracer"})
-                if len(traces) != len(block["transactions"]):
-                    raise Unavailable("Incomplete native transfer traces.")
-                for txid, trace in zip(block["transactions"], traces):
-                    if trace.get("error") or trace.get("txHash", txid) != txid:
-                        raise Unavailable("Native transfer trace unavailable.")
-                    for path, addr, amount in self.calls(trace["result"]):
+                for txid, frame in self.block_traces(block):
+                    for path, addr, amount in self.calls(frame):
                         if addr in targets and amount > 0:
                             yield self.event(point, f"{txid}:call:{path}", addr, self.native, amount)
         if not self.tokens:
@@ -175,16 +248,7 @@ class EVM(Reader):
         topics_to = ["0x" + addr[2:].zfill(64) for addr in targets]
         points = {}
         for offset in range(0, len(topics_to), 64):
-            logs = rpc(
-                "eth_getLogs",
-                {
-                    "fromBlock": hex(start),
-                    "toBlock": hex(end),
-                    "address": list(self.tokens),
-                    "topics": ["0x" + TRANSFER, None, topics_to[offset : offset + 64]],
-                },
-            )
-            for log in logs:
+            for log in self.token_logs(start, end, topics_to[offset : offset + 64]):
                 topics = log["topics"]
                 if (
                     log.get("removed")
@@ -230,7 +294,7 @@ class Solana(Reader):
                 "commitment": "finalized",
                 "transactionDetails": "none",
                 "rewards": False,
-                "maxSupportedTransactionVersion": 0,
+                "maxSupportedTransactionVersion": SOLANA_MAX_TRANSACTION_VERSION,
             },
         )
         if not block or block.get("blockTime") is None:
@@ -260,9 +324,13 @@ class Solana(Reader):
             tx = rpc(
                 "getTransaction",
                 sig,
-                {"commitment": "finalized", "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0},
+                {
+                    "commitment": "finalized",
+                    "encoding": "jsonParsed",
+                    "maxSupportedTransactionVersion": SOLANA_MAX_TRANSACTION_VERSION,
+                },
             )
-            if not tx or not start <= tx["slot"] <= end:
+            if not tx or not start <= tx["slot"] <= end or tx["transaction"]["signatures"][:1] != [sig]:
                 raise Unavailable("Finalized Solana transaction unavailable.")
             meta = tx["meta"]
             if meta["err"]:
@@ -271,6 +339,8 @@ class Solana(Reader):
                 points[tx["slot"]] = self.point(tx["slot"])
             point = points[tx["slot"]]
             keys = [k["pubkey"] for k in tx["transaction"]["message"]["accountKeys"]]
+            if len(keys) != len(meta["preBalances"]) or len(keys) != len(meta["postBalances"]):
+                raise Unavailable("Incomplete Solana account balances.")
             for index, addr in enumerate(keys):
                 amount = meta["postBalances"][index] - meta["preBalances"][index]
                 if addr in targets and amount > 0:
