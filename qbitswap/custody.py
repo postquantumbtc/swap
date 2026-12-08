@@ -61,21 +61,42 @@ class Keys:
         return Account.from_key(key.secret).address.lower()
 
 
+def indexed_utxos(primary, addr):
+    path = f"/address/{addr}/utxo"
+    try:
+        response = requests.get(primary.rstrip("/") + path, timeout=20)
+        response.raise_for_status()
+    except (requests.Timeout, requests.ConnectionError, requests.HTTPError) as exc:
+        fallback = os.getenv("SWAP_BITCOIN_ESPLORA_FALLBACK", "").rstrip("/")
+        if not fallback:
+            raise
+        if isinstance(exc, requests.HTTPError) and 400 <= exc.response.status_code < 500 and exc.response.status_code != 429:
+            raise
+        genesis = requests.get(fallback + "/block-height/0", timeout=20)
+        genesis.raise_for_status()
+        if genesis.text.strip() != catalog()["bitcoin"].identity:
+            raise Unavailable("Bitcoin address index network identity mismatch.")
+        response = requests.get(fallback + path, timeout=20)
+        response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list):
+        raise Unavailable("Incomplete Bitcoin address index response.")
+    return rows
+
+
 def btc_coins(ep, addr):
     endpoint = os.getenv("SWAP_BITCOIN_ESPLORA")
     if endpoint:
-        resp = requests.get(f"{endpoint.rstrip('/')}/address/{addr}/utxo", timeout=20)
-        resp.raise_for_status()
-        candidates = resp.json()
+        candidates = indexed_utxos(endpoint, addr)
     else:
         candidates = ep.rpc("scantxoutset", "start", [f"addr({addr})"])["unspents"]
     coins = []
-    for item in candidates:
-        coin = ep.rpc("gettxout", item["txid"], item["vout"], True)
+    for txid, vout in sorted({(item["txid"], item["vout"]) for item in candidates}):
+        coin = ep.rpc("gettxout", txid, vout, True)
         if coin and coin["confirmations"] >= 6 and coin["scriptPubKey"].get("address") == addr:
             if not coin["coinbase"] or coin["confirmations"] >= 100:
-                coins.append((item["txid"], item["vout"], int(Decimal(coin["value"]) * 10**8)))
-    return sorted(coins)
+                coins.append((txid, vout, int(Decimal(coin["value"]) * 10**8)))
+    return coins
 
 
 def bitcoin_payment(ep, keys, job):

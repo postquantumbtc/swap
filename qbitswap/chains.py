@@ -127,7 +127,11 @@ class EVM(Reader):
         return int(finalized_state(self.endpoint, "eth_call", {"to": contract, "data": "0x313ce567"}), 16)
 
     def identity(self):
-        return str(int(self.endpoint.rpc("eth_chainId"), 16))
+        identity = int(self.endpoint.rpc("eth_chainId"), 16)
+        trace = getattr(self.endpoint, "trace_endpoint", None)
+        if trace and int(trace.rpc("eth_chainId"), 16) != identity:
+            raise Unavailable("Trace provider network identity mismatch.")
+        return str(identity)
 
     def head(self):
         return int(self.endpoint.rpc("eth_getBlockByNumber", "finalized", False)["number"], 16)
@@ -176,10 +180,11 @@ class EVM(Reader):
     def block_traces(self, block):
         txids = block["transactions"]
         tracer = {"tracer": "callTracer"}
+        endpoint = getattr(self.endpoint, "trace_endpoint", None) or self.endpoint
         methods = (("debug_traceBlockByHash", block["hash"]), ("debug_traceBlockByNumber", block["number"]))
         for method, ref in methods:
             try:
-                rows = self.endpoint.rpc(method, ref, tracer)
+                rows = endpoint.rpc(method, ref, tracer)
             except RPCError as exc:
                 if exc.code == -32012:  # This plan offers transaction tracing.
                     break
@@ -196,24 +201,26 @@ class EVM(Reader):
                 for txid, row in zip(txids, rows)
             ):
                 raise Unavailable("Native transfer trace unavailable.")
-            if method == "debug_traceBlockByNumber":
-                self.verify_trace_block(block)
+            if method == "debug_traceBlockByNumber" or endpoint is not self.endpoint:
+                self.verify_trace_block(block, endpoint)
             return zip(txids, [row["result"] for row in rows])
 
         frames = []
         for offset in range(0, len(txids), 10):
             chunk = txids[offset : offset + 10]
-            batch = self.endpoint.batch([("debug_traceTransaction", [txid, tracer]) for txid in chunk])
+            batch = endpoint.batch([("debug_traceTransaction", [txid, tracer]) for txid in chunk])
             if len(batch) != len(chunk) or any(not isinstance(f, dict) or not f.get("type") for f in batch):
                 raise Unavailable("Incomplete native transaction traces.")
             frames.extend(batch)
-        self.verify_trace_block(block)
+        self.verify_trace_block(block, endpoint)
         return zip(txids, frames)
 
-    def verify_trace_block(self, block):
-        final = self.endpoint.rpc("eth_getBlockByNumber", block["number"], False)
-        if not final or final["hash"] != block["hash"] or final["transactions"] != block["transactions"]:
-            raise Unavailable("Source block changed during transaction tracing.")
+    def verify_trace_block(self, block, trace):
+        endpoints = (self.endpoint,) if trace is self.endpoint else (trace, self.endpoint)
+        for endpoint in endpoints:
+            final = endpoint.rpc("eth_getBlockByNumber", block["number"], False)
+            if not final or final["hash"] != block["hash"] or final["transactions"] != block["transactions"]:
+                raise Unavailable("Source block changed during transaction tracing.")
 
     def token_logs(self, start, end, recipients):
         query = {

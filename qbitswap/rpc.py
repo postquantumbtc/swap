@@ -9,7 +9,7 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
-from .catalog import QBIT_GENESIS, network
+from .catalog import CHAINS, QBIT_GENESIS, network
 
 
 class Unavailable(Exception):
@@ -68,6 +68,7 @@ class Endpoint:
         self.http = requests.Session()
         self.http.headers.update(headers or {})
         self.http.auth = auth
+        self.trace_endpoint = None
         if not isfinite(interval) or interval < 0:
             raise ValueError("RPC request intervals must be finite and nonnegative.")
         self.interval = interval
@@ -87,6 +88,8 @@ class Endpoint:
                 if self.pacer:
                     self.pacer.defer(limit.retry_after)
                 raise limit
+            if reply.status_code == 413 and isinstance(payload, dict) and payload.get("method") == "eth_getLogs":
+                raise LogRangeError("eth_getLogs", 413)
             if reply.status_code == 403 and isinstance(payload, dict) and "method" in payload:
                 body = reply.json()
                 error = body.get("error") if isinstance(body, dict) else None
@@ -137,14 +140,23 @@ class Endpoint:
         return output
 
 
+def configured_endpoint(prefix, side):
+    return Endpoint(
+        os.environ[prefix + side],
+        json.loads(os.getenv(prefix + "HEADERS_" + side, "{}")),
+        interval=float(os.getenv(prefix + "INTERVAL_" + side, "0")),
+    )
+
+
 def providers(key):
     prefix = f"SWAP_{key.upper()}_RPC_"
     urls = [os.environ[prefix + side] for side in ("A", "B")]
     parsed = [urlsplit(url) for url in urls]
+    hosts = {(p.hostname or "").rstrip(".") for p in parsed}
     if urls[0].rstrip("/") == urls[1].rstrip("/") or (
         network() == "main"
         and (
-            parsed[0].hostname == parsed[1].hostname
+            len(hosts) != 2
             or (
                 any(p.scheme != "https" for p in parsed)
                 and not (key == "qbit" and {p.hostname for p in parsed} == {"qbit-node", "qbit-observer"})
@@ -152,14 +164,21 @@ def providers(key):
         )
     ):
         raise Unavailable("Configure two independent source RPC providers.")
-    return tuple(
-        Endpoint(
-            url,
-            json.loads(os.getenv(prefix + "HEADERS_" + side, "{}")),
-            interval=float(os.getenv(prefix + "INTERVAL_" + side, "0")),
-        )
-        for url, side in zip(urls, ("A", "B"))
-    )
+    pair = tuple(configured_endpoint(prefix, side) for side in "AB")
+    trace_prefix = f"SWAP_{key.upper()}_TRACE_RPC_"
+    primary_hosts_distinct = len(hosts) == 2
+    for side, primary in zip("AB", pair):
+        trace_url = os.getenv(trace_prefix + side)
+        if trace_url:
+            trace = urlsplit(trace_url)
+            host = (trace.hostname or "").rstrip(".")
+            if key not in CHAINS or CHAINS[key].family != "evm":
+                raise Unavailable("A trace endpoint requires an EVM network.")
+            if not primary_hosts_distinct or trace.scheme != "https" or not host or host in hosts:
+                raise Unavailable("Configure an independent HTTPS trace provider.")
+            hosts.add(host)
+            primary.trace_endpoint = configured_endpoint(trace_prefix, side)
+    return pair
 
 
 class Core(Endpoint):

@@ -16,7 +16,7 @@ from qbitswap.catalog import (
     proceeds,
 )
 from qbitswap.chains import TRANSFER, ata, finalized_state, reader
-from qbitswap.custody import Keys, prepare_source
+from qbitswap.custody import Keys, btc_coins, prepare_source
 from qbitswap.rpc import Endpoint, LogRangeError, RateLimited, RPCError, Unavailable
 from qbitswap.watcher import agree
 from solders.hash import Hash
@@ -335,6 +335,90 @@ def test_transaction_traces_require_a_complete_canonical_block(keys, monkeypatch
         list(r.scan(101, 101, {dest}))
 
 
+def test_dedicated_trace_provider_must_match_chain_block_and_transactions(keys, monkeypatch):
+    dest = keys.address("arbitrum", 1)
+    asset = CHAINS["arbitrum"].assets[0]
+    primary, trace, peer = [FixtureRPC("arbitrum", asset, dest, 50) for _ in range(3)]
+    primary.trace_endpoint = trace
+    pair = [reader("arbitrum", endpoint) for endpoint in (primary, peer)]
+    normal_rpc, trace_rpc = primary.rpc, trace.rpc
+
+    def read(method, *args):
+        assert not method.startswith("debug_")
+        return normal_rpc(method, *args)
+
+    def trace_read(method, *args):
+        assert method in ("eth_chainId", "eth_getBlockByNumber", "debug_traceBlockByHash")
+        return trace_rpc(method, *args)
+
+    monkeypatch.setattr(primary, "rpc", read)
+    monkeypatch.setattr(trace, "rpc", trace_read)
+    for r in pair:
+        r.check()
+    rows = agree(pair, lambda r: list(r.scan(101, 101, {dest})))
+    assert len(rows) == 1 and rows[0].amount == 50
+    trace.units += 1
+    with pytest.raises(Unavailable, match="disagree"):
+        agree(pair, lambda r: list(r.scan(101, 101, {dest})))
+    trace.units -= 1
+
+    trace.identity = "1"
+    with pytest.raises(Unavailable, match="identity"):
+        pair[0].check()
+    trace.identity = primary.identity
+    trace.hash = "other"
+    with pytest.raises(Unavailable, match="changed"):
+        list(pair[0].scan(101, 101, {dest}))
+    trace.hash = primary.hash
+    trace.sig = "34" * 32
+    with pytest.raises(Unavailable):
+        list(pair[0].scan(101, 101, {dest}))
+
+
+def test_bitcoin_index_fallback_verifies_network_and_rechecks_unspent_outputs(monkeypatch):
+    monkeypatch.setenv("SWAP_NETWORK", "main")
+    monkeypatch.setenv("SWAP_BITCOIN_ESPLORA", "https://primary.example")
+    monkeypatch.setenv("SWAP_BITCOIN_ESPLORA_FALLBACK", "https://backup.example")
+    addr = "funding-address"
+    txid = "12" * 32
+    genesis = CHAINS["bitcoin"].identity
+    primary_status = 503
+    output = {"txid": txid, "vout": 0, "value": 99}
+    calls = []
+
+    def get(url, **kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        if url.startswith("https://primary.example/"):
+            response.status_code = primary_status
+        elif url == "https://backup.example/block-height/0":
+            response._content = genesis.encode()
+        else:
+            assert url == "https://backup.example/address/funding-address/utxo"
+            response._content = json.dumps([output, output, dict(output, vout=1)]).encode()
+        return response
+
+    def rpc(method, tx, idx, mempool):
+        assert (method, tx, mempool) == ("gettxout", txid, True)
+        calls.append(idx)
+        if idx == 0:
+            return {
+                "value": Decimal("0.000002"), "confirmations": 6, "coinbase": False,
+                "scriptPubKey": {"address": addr},
+            }
+
+    ep = Endpoint("https://core.example")
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(ep, "rpc", rpc)
+    assert btc_coins(ep, addr) == [(txid, 0, 200)] and calls == [0, 1]
+    genesis = "wrong network"
+    with pytest.raises(Unavailable, match="identity"):
+        btc_coins(ep, addr)
+    primary_status = 403
+    with pytest.raises(requests.HTTPError):
+        btc_coins(ep, addr)
+
+
 def test_finalized_state_retries_at_the_same_canonical_height(monkeypatch):
     ep = Endpoint("https://example.invalid")
     changed = False
@@ -372,6 +456,11 @@ def test_restricted_rpc_and_log_ranges(monkeypatch):
     with pytest.raises(RPCError) as error:
         endpoint.rpc("debug_traceBlockByHash", "sample", {"tracer": "callTracer"})
     assert error.value.code == -32012
+    denied.status_code = 413
+    with pytest.raises(LogRangeError):
+        endpoint.rpc("eth_getLogs", {})
+    with pytest.raises(Unavailable, match="413"):
+        endpoint.rpc("eth_getBlockByNumber", "finalized", False)
 
     covered = []
 

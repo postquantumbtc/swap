@@ -16,6 +16,16 @@ TATUM_TEST_ENDPOINTS = {
 }
 
 
+def https_host(url, key):
+    host = urlsplit(url).hostname
+    if (
+        not url.startswith("https://") or not host or "${" in url or "YOUR_" in url
+        or any(c.isspace() for c in url)
+    ):
+        raise ValueError(f"Supply a complete HTTPS URL for {key}.")
+    return host.rstrip(".")
+
+
 def prepare(network, source, destination):
     if source.resolve() == destination.resolve():
         raise ValueError("Choose a separate output file.")
@@ -35,19 +45,17 @@ def prepare(network, source, destination):
     lines = []
     for chain in CHAINS:
         hosts = set()
+        endpoints = [(f"SWAP_{chain}_RPC_", side) for side in "AB"]
+        trace = f"SWAP_{chain}_TRACE_RPC_"
         for side in "AB":
-            base = f"SWAP_{chain}_RPC_"
+            if values.get(prefix + trace + side):
+                if chain not in ("ETHEREUM", "BSC", "BASE", "ARBITRUM"):
+                    raise ValueError(f"A trace endpoint requires an EVM network, received {chain}.")
+                endpoints.append((trace, side))
+        for base, side in endpoints:
             key = prefix + base + side
             url = values.get(key, "")
-            host = urlsplit(url).hostname
-            if (
-                not url.startswith("https://")
-                or not host
-                or "${" in url
-                or "YOUR_" in url
-                or any(c.isspace() for c in url)
-            ):
-                raise ValueError(f"Supply a complete HTTPS URL for {key}.")
+            host = https_host(url, key)
             if host in hosts:
                 raise ValueError(f"Choose distinct providers for {chain}.")
             hosts.add(host)
@@ -82,6 +90,12 @@ def prepare(network, source, destination):
                     interval_key + "=" + str(interval),
                 )
             )
+
+    for key in ("SWAP_BITCOIN_ESPLORA", "SWAP_BITCOIN_ESPLORA_FALLBACK"):
+        url = values.get(prefix + key, "")
+        if url:
+            https_host(url, prefix + key)
+            lines.append(key + "=" + url)
 
     fd, name = tempfile.mkstemp(dir=destination.parent, prefix=".external-rpc-")
     try:
